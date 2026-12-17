@@ -27,6 +27,125 @@ The agent supplies the judgment about which changes are valid. For example,
 an importer that **requires** an attachments directory should reject a project
 without one. A useful check starts with a rule from the software's contract.
 
+## Quick start
+
+Casework runs on macOS and Linux. Put the `casework` binary on your
+`PATH` and run `casework` to see the available checks and recent failures
+in the current directory. To build from this repository with stable Rust,
+run `cargo install --path . --locked`. Only the person building the binary
+needs Rust. The target program uses its own runtime.
+
+### Try it with a coding agent
+
+The [sample command](examples/batch.mjs) has a deliberate bug. With Node.js
+available, give the agent the following task from the repository root.
+
+> The batch command accepts integer sizes 1 through 50 inclusive. It exits
+> with 0 for valid sizes and 1 otherwise. Run it as `node examples/batch.mjs N`.
+> Use the installed `casework` CLI to find a counterexample before editing
+> the command. Fix the command, replay the counterexample and recheck the
+> boundary. Report the original failing size and the result after the fix.
+
+To try the same check directly, run the following from the repository root.
+
+```sh
+casework check boundary --limit 50 -- node examples/batch.mjs '{value}'
+```
+
+The first run should report input `50`, expected exit `0`, actual exit `1`
+and a case ID. Casework runs the control and the failing example three
+times in total before saving a finding. After editing the application, run
+`casework replay <id>` from the same directory. A successful replay covers
+the saved input and its control. Rerun the original check for full coverage
+of this boundary.
+
+### Pick a check
+
+| When the contract says… | Use | Casework tries |
+| --- | --- | --- |
+| An empty directory can be omitted | `check optional-dir` | Empty as the control, then absent |
+| A maximum is inclusive | `check boundary` | One below as the control, then the maximum and one above |
+| A property holds over a range | `check integers` | The minimum as the control, then the maximum and seeded samples |
+
+For an importer with an optional directory, start from a small valid example
+with that directory empty or absent. The parent directory must exist.
+
+```sh
+casework check optional-dir --fixture sample --path attachments \
+  --expect-exit 0 -- importer '{fixture}'
+```
+
+Casework preserves the fixture's directory name and gives the target a new
+copy each time. It rejects links, special files and populated optional
+directories. A changed fixture invalidates replay. Keep temporary files and
+Casework state outside the source fixture.
+
+For both direct checks, `--` separates options from the target executable
+and its arguments. Casework substitutes the placeholder directly in the
+arguments. It does not invoke a shell. A boundary check expects exit 0 up to
+the limit and 1 above it. Override these with `--expect-exit` and `--over-exit`.
+Exit checks only measure the exit code. Use an adapter to check returned data.
+
+### Save a recipe or supply a property
+
+`casework run examples/boundary.json` runs the same [boundary check](examples/boundary.json).
+The JSON keys match the check name in `kind`, an array of strings in `command`,
+and the options with underscores in place of hyphens. Paths are relative to
+the working directory. Recipes execute commands, so use only trusted recipes.
+
+The [example adapter](examples/adapter.mjs) checks the batch rule through
+a function call. Any language that reads and writes JSON Lines will work.
+
+```sh
+casework check integers --min 1 --max 100 --cases 100 --seed 7 \
+  -- node examples/adapter.mjs
+```
+
+The adapter stays alive across cases. Read one line such as
+`{"id":1,"input":12}` and flush a reply such as `{"id":1,"ok":true}` or
+`{"id":1,"ok":false,"reason":"unexpected rejection"}`. Echo the numeric ID.
+Keep responses under 16 KiB, send logs to stderr and exit 0 on EOF. Each input
+must be independent. Use a stable reason for the same input so fresh adapters
+can confirm the same failure. If setup fails, exit nonzero so the run is
+inconclusive.
+
+Use signed 32-bit bounds and 1–10,000 samples. The default is 100 samples
+with seed 1. Repeated values are possible. On a mismatch, Casework bisects
+between a passing and a failing input, then checks the reduced example with
+two fresh adapters. Disjoint failures can have smaller examples elsewhere.
+
+### Interpret the result
+
+| Status | Exit | Meaning |
+| --- | --- | --- |
+| `passed` | 0 | The exercised cases met the stated expectation. |
+| `failed` | 1 | A mismatch reproduced. Inspect the input and verify the expectation. |
+| `inconclusive` | 1 | The control failed, results varied, or execution could not finish. |
+| `usage_error` | 2 | Fix the command syntax. |
+
+Default output uses compact [TOON](https://toonformat.dev/). Use `--json`
+before `--` for automation. The `cases` count includes controls and reduction
+attempts in the first run, excluding confirmation runs. Use
+`casework inspect <id> --full` to read the saved command and diagnostic
+without executing it. Inspection exits 0 on success and shows the original
+finding. Use `--timeout-ms` to change the 10-second execution budget for the
+whole check, up to 300 seconds. Each command has `--help`.
+
+### Local data and execution
+
+Casework runs trusted commands with your environment and working directory.
+Fixture copying protects the input passed through `{fixture}`. The target
+still has your normal permissions. Run untrusted code in a separate sandbox.
+
+Saved failures include the command, arguments, input, fixture digest when
+applicable, and diagnostic text. The runner retains up to 8 KiB per output
+stream for exit checks. Avoid secrets in arguments or output. Records are
+scoped to the working directory under `$CASEWORK_HOME`, defaulting to
+`$XDG_STATE_HOME/casework` or `$HOME/.local/state/casework`. For an ephemeral
+session set `CASEWORK_HOME` to an absolute private scratch directory and
+remove it when finished. Replay uses the current program and environment
+with the saved arguments and the same Casework version.
+
 ## License
 
 [MIT](LICENSE)

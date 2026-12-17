@@ -1,0 +1,252 @@
+mod cli;
+mod engine;
+mod fixture;
+mod process;
+
+use anyhow::{Context, Result, ensure};
+use clap::{Parser, error::ErrorKind};
+use cli::{Action, Cli, Recipe};
+use engine::{Failure, Outcome};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    env, fs,
+    io::Read,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::{Duration, Instant},
+};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn state_dir() -> Result<PathBuf> {
+    let base = env::var_os("CASEWORK_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("XDG_STATE_HOME").map(|v| PathBuf::from(v).join("casework")))
+        .or_else(|| env::var_os("HOME").map(|v| PathBuf::from(v).join(".local/state/casework")))
+        .context("set CASEWORK_HOME to an absolute private directory")?;
+    ensure!(base.is_absolute(), "set an absolute CASEWORK_HOME");
+    let key = Sha256::digest(env::current_dir()?.as_os_str().as_encoded_bytes());
+    Ok(base.join(format!("{key:x}")))
+}
+
+fn read_file(path: &Path) -> Result<Vec<u8>> {
+    ensure!(
+        path.is_file(),
+        "expected a regular file at {}",
+        path.display()
+    );
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(262145).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 262144, "file exceeds 256 KiB");
+    Ok(bytes)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    version: String,
+    recipe: Recipe,
+    fixture_digest: Option<String>,
+    failure: Failure,
+    cases: usize,
+}
+
+fn save(record: &Record) -> Result<String> {
+    let dir = state_dir()?;
+    let bytes = serde_json::to_vec(record)?;
+    ensure!(
+        bytes.len() <= 262144,
+        "failure record exceeds 256 KiB, use shorter arguments"
+    );
+    let id = format!("{:x}", Sha256::digest(&bytes))[..20].to_string();
+    fs::create_dir_all(&dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+    std::io::Write::write_all(&mut tmp, &bytes)?;
+    tmp.persist(dir.join(format!("{id}.json")))?;
+    Ok(id)
+}
+
+fn load(id: &str) -> Result<Record> {
+    ensure!(
+        id.len() == 20 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "use a 20-character case ID"
+    );
+    let bytes = read_file(&state_dir()?.join(format!("{id}.json")))
+        .context("case unavailable here, use its original working directory and CASEWORK_HOME")?;
+    ensure!(
+        format!("{:x}", Sha256::digest(&bytes)).starts_with(id),
+        "saved case changed"
+    );
+    let record: Record = serde_json::from_slice(&bytes)?;
+    ensure!(
+        record.version == VERSION,
+        "case requires Casework {}",
+        record.version
+    );
+    Ok(record)
+}
+
+fn short(s: &str) -> String {
+    let mut text = s.chars().take(360).collect::<String>();
+    if s.len() > text.len() {
+        text.push_str("… [truncated]");
+    }
+    text
+}
+
+fn finding(id: &str, r: &Record, full: bool) -> Value {
+    let mut v = json!({
+        "status": "failed",
+        "id": id,
+        "check": r.recipe.name(),
+        "cases": r.cases,
+        "reproduced": "3/3",
+        "input": r.failure.input,
+        "expected": r.failure.expected,
+        "actual": r.failure.actual,
+        "diagnostic": short(&r.failure.diagnostic),
+        "help": [format!("casework replay {id}"), format!("casework inspect {id} --full")]
+    });
+    if full {
+        v["record"] = json!(r);
+    }
+    v
+}
+
+fn home() -> Value {
+    let mut saved = Vec::new();
+    if let Ok(dir) = state_dir()
+        && let Ok(entries) = fs::read_dir(dir)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|s| s == "json")
+                && let Some(id) = p.file_stem().and_then(|s| s.to_str())
+                && id.len() == 20
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                saved.push((
+                    entry.metadata().and_then(|m| m.modified()).ok(),
+                    id.to_owned(),
+                ));
+            }
+        }
+    }
+    saved.sort_unstable_by(|a, b| b.cmp(a));
+    json!({
+        "tool": "casework",
+        "version": VERSION,
+        "executable": env::current_exe().ok(),
+        "purpose": "Check a program's behavior on small input changes and replay failures.",
+        "savedCasesHere": saved.len(),
+        "recent": saved.iter().take(3).map(|(_,id)|id).collect::<Vec<_>>(),
+        "checks": [
+            "optional-dir — empty vs absent",
+            "boundary — below, at and above a maximum",
+            "integers — generate and reduce JSON Lines cases"
+        ],
+        "help": [
+            "casework check optional-dir --fixture <dir> --path <relative-dir> -- <command> {fixture}",
+            "casework check boundary --limit <n> -- <command> {value}",
+            "casework check integers --help",
+            "casework run <recipe.json>",
+            "casework replay <id>"
+        ]
+    })
+}
+
+fn run(cli: Cli) -> Result<(u8, Value)> {
+    let mut previous = None;
+    let recipe = match cli.action {
+        None => return Ok((0, home())),
+        Some(Action::Check { recipe }) => recipe,
+        Some(Action::Run { file }) => {
+            serde_json::from_slice(&read_file(&file)?).context("invalid recipe")?
+        }
+        Some(Action::Inspect { id }) => return Ok((0, finding(&id, &load(&id)?, cli.full))),
+        Some(Action::Replay { id }) => {
+            let record = load(&id)?;
+            previous = Some((id, record.failure.input, record.fixture_digest));
+            record.recipe
+        }
+    };
+    let deadline = Instant::now() + Duration::from_millis(cli.timeout_ms);
+    let Outcome {
+        cases,
+        failure,
+        digest,
+    } = engine::run(
+        &recipe,
+        previous.as_ref().map(|v| v.1),
+        previous.as_ref().and_then(|v| v.2.as_deref()),
+        deadline,
+    )?;
+    let (code, mut result) = if let Some(failure) = failure {
+        let r = Record {
+            version: VERSION.into(),
+            recipe,
+            fixture_digest: digest,
+            failure,
+            cases,
+        };
+        let id = match &previous {
+            Some((id, ..)) => id.clone(),
+            None => save(&r)?,
+        };
+        (1, finding(&id, &r, cli.full))
+    } else {
+        (
+            0,
+            json!({"status":"passed","check":recipe.name(),"cases":cases,"failures":0}),
+        )
+    };
+    if let Some((id, _, _)) = previous {
+        result["replayOf"] = json!(id);
+    }
+    Ok((code, result))
+}
+
+fn emit(json_mode: bool, object: &Value) {
+    if !json_mode && let Ok(text) = toon_format::encode_default(object) {
+        println!("{text}");
+    } else {
+        println!("{object}");
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::DisplayVersion | ErrorKind::DisplayHelp
+            ) =>
+        {
+            print!("{err}");
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            let json_mode = env::args_os()
+                .take_while(|s| s != "--")
+                .any(|s| s == "--json");
+            emit(
+                json_mode,
+                &json!({"status":"usage_error","error":short(&err.to_string()),"help":["casework --help"]}),
+            );
+            return 2.into();
+        }
+    };
+    let json = cli.json;
+    let (code, object) = run(cli).unwrap_or_else(|error| {
+        let summary = json!({
+            "status": "inconclusive",
+            "error": short(&format!("{error:#}")),
+            "help": ["casework check --help"]
+        });
+        (1, summary)
+    });
+    emit(json, &object);
+    code.into()
+}
