@@ -1,0 +1,7 @@
+{
+  "kind": "boundary",
+  "limit": 50,
+  "expect_exit": 0,
+  "over_exit": 1,
+  "command": ["node", "examples/batch.mjs", "{value}"]
+}
