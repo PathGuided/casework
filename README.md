@@ -149,12 +149,16 @@ the failure going away. `needed` lists the inputs that still differ from the
 control, and `cause` says whether one is enough or they are needed together.
 Other combinations can fail for other reasons, so run the check again after a fix.
 
-`--cases` limits the combinations tried in addition to the control. The default
-is 100 and the maximum is 10,000. When the next larger group of changes does not
-fit in the limit, Casework uses the remaining cases for a sample of all
-combinations it has not tried. The same `--seed` selects the same sample.
-The result reports `run` and `total` under `combinations`. A pass covers all
-the listed values only when the two numbers are equal.
+`--cases` limits the initial search after the control. The default is 100 and
+the maximum is 10,000. When the next group of changes would exceed the limit,
+Casework samples the remaining combinations to fill the budget. The same
+`--seed` selects the same sample.
+
+On failure, Casework can try extra combinations to reduce the failing input.
+`combinations.run` counts distinct combinations tested, including the control
+and reduction attempts. The two fresh adapters that confirm a failure add
+requests without increasing this count. A pass covers all combinations only
+when `combinations.run` equals `combinations.total`.
 
 ### Interpret the result
 

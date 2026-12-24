@@ -1,7 +1,7 @@
 use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{path::PathBuf, str::FromStr};
+use std::{collections::HashSet, path::PathBuf, str::FromStr};
 
 #[derive(Parser)]
 #[command(
@@ -87,7 +87,6 @@ impl FromStr for Vary {
         let (name, list) = text
             .split_once('=')
             .ok_or("use NAME=CONTROL,VALUE such as rows=0,1,100")?;
-        let mut values = Vec::new();
         for part in std::iter::once(name).chain(list.split(',')) {
             if part.is_empty() || part != part.trim() {
                 return Err(format!(
@@ -95,15 +94,17 @@ impl FromStr for Vary {
                 ));
             }
         }
+        let mut values = Vec::new();
+        let mut seen = HashSet::new();
         for part in list.split(',') {
+            if !seen.insert(part) {
+                return Err(format!("input {name} repeats the value {part}"));
+            }
             // Text such as 007 or +1 stays a string so no characters are lost.
             let value = match part.parse::<i64>() {
                 Ok(n) if n.to_string() == part => Value::from(n),
                 _ => Value::from(part),
             };
-            if values.contains(&value) {
-                return Err(format!("input {name} repeats the value {part}"));
-            }
             values.push(value);
         }
         if values.len() < 2 {
@@ -219,7 +220,7 @@ pub enum Recipe {
         /// Input name, its control value, then other values. Repeat for each input
         #[arg(long, required = true, value_name = "NAME=CONTROL,VALUE...")]
         vary: Vec<Vary>,
-        /// Most combinations to try in addition to the control
+        /// Maximum search cases after the control. Reduction and confirmation can add requests
         #[arg(long, default_value_t = 100)]
         #[serde(default = "count")]
         cases: u32,
