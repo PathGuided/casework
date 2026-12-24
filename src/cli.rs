@@ -1,6 +1,7 @@
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use serde_json::Value;
+use std::{path::PathBuf, str::FromStr};
 
 #[derive(Parser)]
 #[command(
@@ -20,6 +21,19 @@ pub struct Cli {
     pub timeout_ms: u64,
     #[command(subcommand)]
     pub action: Option<Action>,
+}
+
+impl Cli {
+    /// Reject a set of --vary options that cannot be checked as a usage error.
+    pub fn validated(self) -> Result<Self, clap::Error> {
+        if let Some(Action::Check {
+            recipe: Recipe::Combinations { vary, .. },
+        }) = &self.action
+        {
+            combinations(vary).map_err(|e| Self::command().error(ErrorKind::ValueValidation, e))?;
+        }
+        Ok(self)
+    }
 }
 
 #[derive(Subcommand)]
@@ -48,6 +62,95 @@ fn count() -> u32 {
 }
 fn seed() -> u64 {
     1
+}
+
+/// One named input and its values, written as NAME=CONTROL,VALUE...
+/// Recipes use the same text as --vary.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Vary {
+    pub name: String,
+    pub values: Vec<Value>,
+}
+
+/// Show a value as it is written in --vary
+pub fn plain(value: &Value) -> String {
+    value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_owned)
+}
+
+impl FromStr for Vary {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let (name, list) = text
+            .split_once('=')
+            .ok_or("use NAME=CONTROL,VALUE such as rows=0,1,100")?;
+        let mut values = Vec::new();
+        for part in std::iter::once(name).chain(list.split(',')) {
+            if part.is_empty() || part != part.trim() {
+                return Err(format!(
+                    "remove empty text and surrounding spaces from the name and values in {text:?}"
+                ));
+            }
+        }
+        for part in list.split(',') {
+            // Text such as 007 or +1 stays a string so no characters are lost.
+            let value = match part.parse::<i64>() {
+                Ok(n) if n.to_string() == part => Value::from(n),
+                _ => Value::from(part),
+            };
+            if values.contains(&value) {
+                return Err(format!("input {name} repeats the value {part}"));
+            }
+            values.push(value);
+        }
+        if values.len() < 2 {
+            return Err(format!(
+                "input {name} needs its control value and at least one other value"
+            ));
+        }
+        Ok(Self {
+            name: name.to_owned(),
+            values,
+        })
+    }
+}
+
+impl TryFrom<String> for Vary {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        text.parse()
+    }
+}
+
+impl From<Vary> for String {
+    fn from(vary: Vary) -> Self {
+        let values: Vec<_> = vary.values.iter().map(plain).collect();
+        format!("{}={}", vary.name, values.join(","))
+    }
+}
+
+/// Count every combination, including the control, after checking the inputs.
+pub fn combinations(vary: &[Vary]) -> Result<u64, String> {
+    if vary.len() < 2 {
+        return Err("vary at least two inputs, repeat --vary for each one".into());
+    }
+    let mut total = 1u64;
+    for (i, input) in vary.iter().enumerate() {
+        if vary[..i].iter().any(|v| v.name == input.name) {
+            return Err(format!(
+                "input {} appears twice, list all its values in one --vary",
+                input.name
+            ));
+        }
+        total = total
+            .checked_mul(input.values.len() as u64)
+            .ok_or("too many combinations to count, vary fewer inputs or values")?;
+    }
+    Ok(total)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Subcommand)]
@@ -108,6 +211,26 @@ pub enum Recipe {
         #[arg(last=true, required=true, num_args=1..)]
         command: Vec<String>,
     },
+    /// Vary several named inputs together and find which ones a failure needs
+    #[command(
+        after_help = "Example: casework check combinations --vary valid=0,99,100 --vary invalid=0,1 -- node adapter.mjs\nThe first value of each input forms the control, which must pass. Plain integers are sent as JSON numbers and other values as strings.\nFor each line {\"id\":1,\"input\":{\"valid\":0,\"invalid\":0}}, return {\"id\":1,\"ok\":true} or {\"id\":1,\"ok\":false,\"reason\":\"...\"}. Flush each line."
+    )]
+    Combinations {
+        /// Input name, its control value, then other values. Repeat for each input
+        #[arg(long, required = true, value_name = "NAME=CONTROL,VALUE...")]
+        vary: Vec<Vary>,
+        /// Most combinations to try in addition to the control
+        #[arg(long, default_value_t = 100)]
+        #[serde(default = "count")]
+        cases: u32,
+        /// Selects the sample when there are more combinations than cases
+        #[arg(long, default_value_t = 1)]
+        #[serde(default = "seed")]
+        seed: u64,
+        /// Executable and arguments passed directly, without a shell
+        #[arg(last=true, required=true, num_args=1..)]
+        command: Vec<String>,
+    },
 }
 
 impl Recipe {
@@ -116,13 +239,15 @@ impl Recipe {
             Self::OptionalDir { .. } => "optional-dir",
             Self::Boundary { .. } => "boundary",
             Self::Integers { .. } => "integers",
+            Self::Combinations { .. } => "combinations",
         }
     }
     pub fn command(&self) -> &[String] {
         match self {
             Self::OptionalDir { command, .. }
             | Self::Boundary { command, .. }
-            | Self::Integers { command, .. } => command,
+            | Self::Integers { command, .. }
+            | Self::Combinations { command, .. } => command,
         }
     }
 }

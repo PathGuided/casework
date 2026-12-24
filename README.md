@@ -66,6 +66,7 @@ of this boundary.
 | An empty directory can be omitted | `check optional-dir` | Empty as the control, then absent |
 | A maximum is inclusive | `check boundary` | One below as the control, then the maximum and one above |
 | A property holds over a range | `check integers` | The minimum as the control, then the maximum and seeded samples |
+| Several rules apply to one input | `check combinations` | The first value of each input as the control, then changes to one input, two inputs and more |
 
 For an importer with an optional directory, start from a small valid example
 with that directory empty or absent. The parent directory must exist.
@@ -113,6 +114,47 @@ Use signed 32-bit bounds and 1–10,000 samples. The default is 100 samples
 with seed 1. Repeated values are possible. On a mismatch, Casework bisects
 between a passing and a failing input, then checks the reduced example with
 two fresh adapters. Disjoint failures can have smaller examples elsewhere.
+
+### Check rules together
+
+Each rule in a contract can pass its own test while the program fails when two
+rules apply to the same input. The [sample preview](examples/preview.mjs) must
+skip invalid rows and return at most 100 rows. It applies the limit first, so
+an invalid row takes the place of a valid one.
+
+```sh
+casework check combinations --vary valid=0,1,99,100,101 --vary invalid=0,1 \
+  -- node examples/preview.mjs
+```
+
+The finding contains the input that failed and the inputs that the failure needs.
+
+```yaml
+input:
+  valid: 100
+  invalid: 1
+needed[2]: valid,invalid
+```
+
+Give two or more inputs, each with its control value first. The adapter works
+as it does for `check integers`, but `input` is an object, as in
+`{"id":7,"input":{"valid":100,"invalid":1}}`. A plain signed 64-bit integer such
+as `100` is sent as a number. Any other text, such as `archived`, `true` or
+`007`, is sent as a string. Values cannot contain commas. In a recipe, write the
+same text in an array: `"vary": ["valid=0,100", "invalid=0,1"]`.
+
+Casework changes one input at a time, then two, then more. On a failure it
+returns inputs to their control values until no single one can return without
+the failure going away. `needed` lists the inputs that still differ from the
+control, and `cause` says whether one is enough or they are needed together.
+Other combinations can fail for other reasons, so run the check again after a fix.
+
+`--cases` limits the combinations tried in addition to the control. The default
+is 100 and the maximum is 10,000. When the next larger group of changes does not
+fit in the limit, Casework uses the remaining cases for a sample of all
+combinations it has not tried. The same `--seed` selects the same sample.
+The result reports `run` and `total` under `combinations`. A pass covers all
+the listed values only when the two numbers are equal.
 
 ### Interpret the result
 

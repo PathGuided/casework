@@ -294,3 +294,230 @@ for line in sys.stdin:
     assert_eq!(out["status"], "inconclusive");
     assert!(out.get("id").is_none());
 }
+
+// Fails when the Python expression `broken` is true for the inputs in `i`.
+// Appends each request line to the file `requests`.
+fn rule(broken: &str) -> String {
+    format!(
+        r#"
+import sys,json
+with open("requests","a") as f:
+    for line in sys.stdin:
+        f.write(line)
+        row=json.loads(line)
+        i=row["input"]
+        print(json.dumps(dict(id=row["id"],ok=not ({broken}),reason="broken")))
+"#
+    )
+}
+
+fn combinations(dir: &TempDir, options: &[&str], source: &str, code: i32) -> Value {
+    let mut argv = vec!["check", "combinations"];
+    argv.extend(options);
+    argv.extend(["--", "python3", "-u", "-c", source]);
+    run(dir, &argv, code)
+}
+
+#[test]
+fn combinations_find_rules_that_fail_together_and_replay_after_a_fix() {
+    let dir = tempdir().unwrap();
+    let program = dir.path().join("preview.py");
+    let write = |rows: &str| {
+        fs::write(
+            &program,
+            format!(
+                r#"
+import sys,json
+for line in sys.stdin:
+    r=json.loads(line)
+    rows=[False]*r["input"]["invalid"]+[True]*r["input"]["valid"]
+    ok=len({rows})==min(r["input"]["valid"],100)
+    print(json.dumps(dict(id=r["id"],ok=ok,reason="wrong row count")))
+"#
+            ),
+        )
+        .unwrap();
+    };
+    write("[r for r in rows[:100] if r]");
+    let check = |code| {
+        run(
+            &dir,
+            &[
+                "check",
+                "combinations",
+                "--vary",
+                "valid=0,1,99,100,101",
+                "--vary",
+                "invalid=0,1",
+                "--",
+                "python3",
+                "-u",
+                "preview.py",
+            ],
+            code,
+        )
+    };
+    let fail = check(1);
+    assert_eq!(fail["input"], json!({"valid":100,"invalid":1}));
+    assert_eq!(fail["needed"], json!(["valid", "invalid"]));
+    assert_eq!(fail["control"], json!({"valid":0,"invalid":0}));
+    let id = fail["id"].as_str().unwrap();
+    let replay = run(&dir, &["replay", id], 1);
+    assert_eq!(replay["input"], fail["input"]);
+    assert_eq!(replay["cases"], 2);
+    write("[r for r in rows if r][:100]");
+    let replay = run(&dir, &["replay", id], 0);
+    assert_eq!(replay["combinations"], json!({"run":2,"total":10}));
+    assert_eq!(check(0)["combinations"], json!({"run":10,"total":10}));
+}
+
+#[test]
+fn combinations_reduce_until_no_input_can_return_to_its_control() {
+    let dir = tempdir().unwrap();
+    let values = (0..=50)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let vary = ["a", "b", "c"].map(|name| format!("{name}={values}"));
+    // One sample changes all three inputs. `a` can return to its control value
+    // only after `c` has returned.
+    let fail = combinations(
+        &dir,
+        &[
+            "--cases", "1", "--vary", &vary[0], "--vary", &vary[1], "--vary", &vary[2],
+        ],
+        &rule(r#"i["b"]>0 and (i["a"]>0 or i["c"]==0)"#),
+        1,
+    );
+    let requests = fs::read_to_string(dir.path().join("requests")).unwrap();
+    let sampled: Value = serde_json::from_str(requests.lines().nth(1).unwrap()).unwrap();
+    for name in ["a", "b", "c"] {
+        assert_ne!(sampled["input"][name], 0, "{sampled}");
+    }
+    assert_eq!(fail["needed"], json!(["b"]));
+    assert_eq!(
+        fail["input"],
+        json!({"a":0,"b":sampled["input"]["b"],"c":0})
+    );
+}
+
+#[test]
+fn limited_combinations_are_repeatable_distinct_and_reported() {
+    let dir = tempdir().unwrap();
+    let log = dir.path().join("requests");
+    let sample = |cases: &str| {
+        let _ = fs::remove_file(&log);
+        let out = combinations(
+            &dir,
+            &[
+                "--cases",
+                cases,
+                "--vary",
+                "a=0,1,2,3",
+                "--vary",
+                "b=0,1,2,3",
+                "--vary",
+                "c=0,1,2,3",
+            ],
+            &rule("False"),
+            0,
+        );
+        let inputs: Vec<[u64; 3]> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let row: Value = serde_json::from_str(line).unwrap();
+                ["a", "b", "c"].map(|name| row["input"][name].as_u64().unwrap())
+            })
+            .collect();
+        assert_eq!(
+            out["combinations"],
+            json!({"run":inputs.len(),"total":64}),
+            "{cases}"
+        );
+        let mut distinct = inputs.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(distinct.len(), inputs.len());
+        inputs
+    };
+    let changed = |input: &[u64; 3]| input.iter().filter(|&&n| n > 0).count();
+    // The control and nine single changes fit, then five samples.
+    let inputs = sample("14");
+    assert_eq!(inputs, sample("14"));
+    assert_eq!(inputs.len(), 15);
+    assert!(inputs[1..10].iter().all(|i| changed(i) == 1));
+    assert!(inputs[10..].iter().all(|i| changed(i) > 1));
+    // Too few cases for the single changes must still reach every input.
+    let inputs = sample("8");
+    assert!((0..3).all(|n| inputs.iter().any(|i| i[n] > 0)));
+    // One less than full coverage, then more than full coverage.
+    assert_eq!(sample("62").len(), 63);
+    assert_eq!(sample("100").len(), 64);
+}
+
+#[test]
+fn combinations_recipe_keeps_input_order_and_value_types() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("recipe.json"),
+        json!({
+            "kind": "combinations",
+            "vary": ["zeta=-1,2", "alpha=007,on hold"],
+            "command": ["python3", "-u", "-c", rule(r#"i["alpha"]=="on hold""#)]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let fail = run(&dir, &["run", "recipe.json"], 1);
+    assert_eq!(fail["needed"], json!(["alpha"]));
+    let log = dir.path().join("requests");
+    let control = r#"{"id":1,"input":{"zeta":-1,"alpha":"007"}}"#;
+    let failure = r#"{"id":2,"input":{"zeta":-1,"alpha":"on hold"}}"#;
+    assert!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .starts_with(&format!("{control}\n{failure}\n"))
+    );
+    fs::remove_file(&log).unwrap();
+    run(&dir, &["replay", fail["id"].as_str().unwrap()], 1);
+    // The replay and its two confirmations.
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        format!("{control}\n{failure}\n").repeat(3)
+    );
+}
+
+#[test]
+fn combinations_reject_ambiguous_inputs() {
+    let dir = tempdir().unwrap();
+    let source = rule("False");
+    for inputs in [
+        ["a=0,1", "a=2,3"],
+        ["a=0,1", "b=1,1"],
+        ["a=0,1", "b=1"],
+        ["a=0,1", "b=1,,2"],
+        ["a=0,1", "b=1, 2"],
+        ["a=0,1", "=1,2"],
+        ["a=0,1", "b"],
+    ] {
+        let options = ["--vary", inputs[0], "--vary", inputs[1]];
+        let err = combinations(&dir, &options, &source, 2);
+        assert_eq!(err["status"], "usage_error", "{inputs:?}");
+        fs::write(
+            dir.path().join("bad.json"),
+            json!({"kind":"combinations","vary":inputs,"command":["python3","-c",source]})
+                .to_string(),
+        )
+        .unwrap();
+        let err = run(&dir, &["run", "bad.json"], 1);
+        assert_eq!(err["status"], "inconclusive", "{inputs:?}");
+    }
+    combinations(&dir, &["--vary", "a=0,1"], &source, 2);
+    // 2^64 combinations do not fit in the reported total.
+    let many: Vec<String> = (0..64).map(|n| format!("--vary=i{n}=0,1")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    combinations(&dir, &many, &source, 2);
+    combinations(&dir, &many[1..], &source, 0);
+    assert_eq!(run(&dir, &[], 0)["savedCasesHere"], 0);
+}
