@@ -5,8 +5,8 @@ mod process;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, error::ErrorKind};
-use cli::{Action, Cli, Recipe};
-use engine::{Failure, Outcome};
+use cli::{Action, Cli, Recipe, combinations, plain};
+use engine::{Failure, Input, Outcome};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -105,13 +105,48 @@ fn finding(id: &str, r: &Record, full: bool) -> Value {
         "input": r.failure.input,
         "expected": r.failure.expected,
         "actual": r.failure.actual,
-        "diagnostic": short(&r.failure.diagnostic),
-        "help": [format!("casework replay {id}"), format!("casework inspect {id} --full")]
+        "diagnostic": short(&r.failure.diagnostic)
     });
+    describe_combinations(&mut v, &r.recipe, r.cases, Some(&r.failure.input));
+    v["help"] = json!([
+        format!("casework replay {id}"),
+        format!("casework inspect {id} --full")
+    ]);
     if full {
         v["record"] = json!(r);
     }
     v
+}
+
+fn describe_combinations(v: &mut Value, recipe: &Recipe, run: usize, input: Option<&Input>) {
+    let Recipe::Combinations { vary, .. } = recipe else {
+        return;
+    };
+    // Each case of this check is a different combination, so none counts twice.
+    v["combinations"] = json!({"run": run, "total": combinations(vary).ok()});
+    let Some(Input::Values(input)) = input else {
+        return;
+    };
+    v["control"] = json!(engine::control_values(vary));
+    let needed: Vec<_> = vary
+        .iter()
+        .filter(|i| input.get(&i.name) != i.values.first())
+        .collect();
+    v["needed"] = needed.iter().map(|i| i.name.as_str()).collect();
+    let values: Vec<_> = needed
+        .iter()
+        .map(|i| format!("{}={}", i.name, plain(&input[&i.name])))
+        .collect();
+    v["cause"] = if let [one] = values.as_slice() {
+        json!(format!(
+            "{one} is enough to fail with every other input at its control value"
+        ))
+    } else {
+        json!(format!(
+            "{} are needed together, the check passes when any one of them returns to its control value",
+            values.join(" and ")
+        ))
+    };
 }
 
 fn home() -> Value {
@@ -144,12 +179,14 @@ fn home() -> Value {
         "checks": [
             "optional-dir — empty vs absent",
             "boundary — below, at and above a maximum",
-            "integers — generate and reduce JSON Lines cases"
+            "integers — generate and reduce JSON Lines cases",
+            "combinations — vary several named inputs together"
         ],
         "help": [
             "casework check optional-dir --fixture <dir> --path <relative-dir> -- <command> {fixture}",
             "casework check boundary --limit <n> -- <command> {value}",
             "casework check integers --help",
+            "casework check combinations --help",
             "casework run <recipe.json>",
             "casework replay <id>"
         ]
@@ -178,7 +215,7 @@ fn run(cli: Cli) -> Result<(u8, Value)> {
         digest,
     } = engine::run(
         &recipe,
-        previous.as_ref().map(|v| v.1),
+        previous.as_ref().map(|v| &v.1),
         previous.as_ref().and_then(|v| v.2.as_deref()),
         deadline,
     )?;
@@ -196,13 +233,18 @@ fn run(cli: Cli) -> Result<(u8, Value)> {
         };
         (1, finding(&id, &r, cli.full))
     } else {
-        (
-            0,
-            json!({"status":"passed","check":recipe.name(),"cases":cases,"failures":0}),
-        )
+        let mut v = json!({"status":"passed","check":recipe.name(),"cases":cases,"failures":0});
+        describe_combinations(&mut v, &recipe, cases, None);
+        (0, v)
     };
     if let Some((id, _, _)) = previous {
         result["replayOf"] = json!(id);
+        // A replay does not rerun the smaller combinations, and the program may
+        // have changed since they passed.
+        if let Some(fields) = result.as_object_mut() {
+            fields.shift_remove("needed");
+            fields.shift_remove("cause");
+        }
     }
     Ok((code, result))
 }
@@ -216,7 +258,7 @@ fn emit(json_mode: bool, object: &Value) {
 }
 
 fn main() -> ExitCode {
-    let cli = match Cli::try_parse() {
+    let cli = match Cli::try_parse().and_then(Cli::validated) {
         Ok(cli) => cli,
         Err(err)
             if matches!(

@@ -1,6 +1,7 @@
 //! A single deadline covers startup, execution, output collection and rechecks.
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
+use serde_json::Value;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     os::unix::process::CommandExt,
@@ -108,7 +109,7 @@ struct Response {
 
 pub struct Adapter {
     child: Process,
-    requests: SyncSender<(u32, i32)>,
+    requests: SyncSender<(u32, Value)>,
     responses: Receiver<Result<Option<Response>>>,
     error: Receiver<std::io::Result<String>>,
     id: u32,
@@ -120,11 +121,11 @@ pub struct Adapter {
 fn exchange(
     mut input: impl Write,
     mut output: impl BufRead,
-    requests: Receiver<(u32, i32)>,
+    requests: Receiver<(u32, Value)>,
     responses: &SyncSender<Result<Option<Response>>>,
 ) -> Result<()> {
-    for (id, n) in requests {
-        writeln!(input, "{{\"id\":{id},\"input\":{n}}}")?;
+    for (id, value) in requests {
+        writeln!(input, "{{\"id\":{id},\"input\":{value}}}")?;
         input.flush()?;
         let mut line = Vec::new();
         let len = output
@@ -173,7 +174,7 @@ impl Adapter {
         })
     }
 
-    pub fn check(&mut self, input: i32) -> Result<Option<String>> {
+    pub fn check(&mut self, input: Value) -> Result<Option<String>> {
         remaining(self.end)?;
         self.id += 1;
         self.requests
