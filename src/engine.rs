@@ -21,6 +21,8 @@ pub enum Input {
     Number(i32),
     #[serde(untagged)]
     Values(Map<String, Value>),
+    #[serde(untagged)]
+    Units(Vec<String>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -31,10 +33,13 @@ pub struct Failure {
     pub diagnostic: String,
 }
 
-pub struct Outcome {
-    pub cases: usize,
-    pub failure: Option<Failure>,
-    pub digest: Option<String>,
+pub enum Outcome {
+    Single {
+        cases: usize,
+        failure: Option<Failure>,
+        digest: Option<String>,
+    },
+    Pools(crate::isolate::Report),
 }
 
 fn exit_check(
@@ -78,6 +83,7 @@ fn control(result: Option<Failure>) -> Result<()> {
 fn command_cases(
     control_input: &Input,
     inputs: &[Input],
+    digest: Option<String>,
     replay: Option<&Input>,
     mut check: impl FnMut(&Input) -> Result<Option<Failure>>,
 ) -> Result<Outcome> {
@@ -100,17 +106,17 @@ fn command_cases(
                     "inconsistent failure, exit codes differ"
                 );
             }
-            return Ok(Outcome {
+            return Ok(Outcome::Single {
                 cases,
                 failure: Some(failure),
-                digest: None,
+                digest,
             });
         }
     }
-    Ok(Outcome {
+    Ok(Outcome::Single {
         cases,
         failure: None,
-        digest: None,
+        digest,
     })
 }
 
@@ -139,12 +145,16 @@ pub fn run(
                     "fixture changed since capture, run a fresh check"
                 );
             }
-            let mut outcome = command_cases(&Input::Empty, &[Input::Absent], replay, |case| {
-                let (_dir, copy) = original.make(*case == Input::Empty, end)?;
-                exit_check(command, "{fixture}", &copy, case, *expect_exit, end)
-            })?;
-            outcome.digest = Some(original.digest);
-            Ok(outcome)
+            command_cases(
+                &Input::Empty,
+                &[Input::Absent],
+                Some(original.digest.clone()),
+                replay,
+                |case| {
+                    let (_dir, copy) = original.make(*case == Input::Empty, end)?;
+                    exit_check(command, "{fixture}", &copy, case, *expect_exit, end)
+                },
+            )
         }
         Recipe::Boundary {
             limit,
@@ -161,6 +171,7 @@ pub fn run(
             command_cases(
                 &Input::Number(before),
                 &[Input::Number(*limit), Input::Number(after)],
+                None,
                 replay,
                 |case| {
                     let Input::Number(n) = case else {
@@ -170,6 +181,9 @@ pub fn run(
                     exit_check(command, "{value}", &n.to_string(), case, expected, end)
                 },
             )
+        }
+        Recipe::Isolate { units, probes, .. } => {
+            crate::isolate::run(command, units, *probes, replay, end)
         }
         Recipe::Integers {
             min,
@@ -225,7 +239,7 @@ pub fn run(
             let failure = failing
                 .map(|(n, reason)| confirm(command, end, &json!(min), Input::Number(n), reason))
                 .transpose()?;
-            Ok(Outcome {
+            Ok(Outcome::Single {
                 cases: runs,
                 failure,
                 digest: None,
@@ -264,7 +278,7 @@ pub fn run(
                     confirm(command, end, &control, input, reason)
                 })
                 .transpose()?;
-            Ok(Outcome {
+            Ok(Outcome::Single {
                 cases: ran.len(),
                 failure,
                 digest: None,
@@ -409,7 +423,7 @@ fn sample<S: Strategy>(from: S, runner: &mut TestRunner) -> Result<S::Value> {
 }
 
 /// Save a failure only when two fresh adapters give the same reason for it.
-fn confirm(
+pub(crate) fn confirm(
     command: &[String],
     end: Instant,
     control: &Value,
@@ -432,7 +446,11 @@ fn confirm(
     })
 }
 
-fn start_controlled(command: &[String], end: Instant, control: &Value) -> Result<Adapter> {
+pub(crate) fn start_controlled(
+    command: &[String],
+    end: Instant,
+    control: &Value,
+) -> Result<Adapter> {
     let mut worker = Adapter::start(command, end)?;
     if let Some(reason) = worker.check(control.clone())? {
         anyhow::bail!(

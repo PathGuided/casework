@@ -66,6 +66,7 @@ original search and cover all three boundary values after the fix.
 | An empty directory can be omitted | `check optional-dir` | Empty as the control, then absent |
 | A maximum is inclusive | `check boundary` | One below as the control, then the maximum and one above |
 | A property holds over a range | `check integers` | The minimum as the control, then the maximum and seeded samples |
+| A group fails if any member fails alone, and passes otherwise | `check isolate` | Split failing groups and confirm each failing unit independently |
 | Several rules apply to one input | `check combinations` | The first value of each input as the control, then changes to one input, two inputs and more |
 
 For an importer with an optional directory, start from a small valid example
@@ -160,6 +161,49 @@ and reduction attempts. The two fresh adapters that confirm a failure add
 requests without increasing this count. A pass covers all combinations only
 when `combinations.run` equals `combinations.total`.
 
+### Isolate independent failures
+
+Use `check isolate` when the adapter can run a subset of independent checks in
+one request. A group must fail exactly when one or more members fail alone.
+For example, [the preference reader](examples/isolate.mjs) incorrectly uses
+defaults for saved values of `false` and `0`.
+
+```sh
+casework check isolate --units theme,zoom,autosave,locale,volume,tabs,wrap,font \
+  -- node examples/isolate.mjs
+```
+
+The adapter receives `{"id":1,"input":[]}` as a passing control. Each later
+input is an array of unit names. Use the same JSON Lines responses as
+`check integers`. Run each request from the same starting state. On failure,
+return a stable diagnostic that explains the violated rule.
+
+Casework checks the full group, splits failing groups and tests suspected units
+individually. It restarts the search on the remaining units after each finding.
+Read these fields before editing.
+
+- `isolated` gives each failing unit, diagnostic and saved case ID. The example
+  finds `autosave` and `volume`. Each failed alone in three adapter processes.
+  Try changing `||` to `??` in the reader. Use `casework replay <id>` for one
+  finding and `casework recheck <id>` on either ID for the whole search.
+- `passingPools` lists groups that passed together. This only supports leaving
+  their members alone under the independence assumption. Interacting failures
+  can hide inside a passing group. If units can mask or trigger each other,
+  use `check combinations` with the relevant inputs instead.
+- `unresolved` lists units still open when the search budget runs out. The
+  status is `failed` if a failure was confirmed and `inconclusive` otherwise.
+  Increase `--probes` or check these units separately. A contradiction during
+  splitting or confirmation also gives an inconclusive result.
+
+Use 1–128 unique names of up to 64 bytes each, without commas, control
+characters or surrounding spaces. A JSON recipe uses `"kind":"isolate"` and
+`"units":["parse","sort","export"]`. The optional `probes` limit defaults to 64
+and accepts 1–10,000. In a search result, `probes` counts nonempty requests,
+`cases` includes the initial control and `requests` also counts two fresh
+control-and-witness pairs per finding. Sparse failures can take fewer search
+probes than checking every unit. Include confirmations and startup costs when
+comparing total work.
+
 ### Interpret the result
 
 | Status | Exit | Meaning |
@@ -175,8 +219,10 @@ Read `scope` alongside `status` on a pass or a finding.
 | --- | --- |
 | `replay` | The control and one saved counterexample. Follow the suggested `casework recheck <id>` after a pass. |
 | `complete` | Both directory variants, all three boundary inputs or every combination in the declared grid. |
+| `pooled` | Each unit appears in a passing group or failed alone. Only the listed groups were checked for passes. |
+| `singleton` | An inspected isolation record describes one failing unit. Recheck to see current group coverage. |
 | `sampled` | A passing integer search or a passing subset of combinations. Integer draws may repeat. |
-| `partial` | A failure stopped the search without establishing full coverage. |
+| `partial` | The search stopped at a failure or exhausted its budget before resolving every unit. |
 
 Recheck uses the saved recipe, including its case budget and seed. A recheck
 can still sample inputs or stop at a failure. Its result identifies the original

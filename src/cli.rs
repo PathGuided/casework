@@ -24,13 +24,20 @@ pub struct Cli {
 }
 
 impl Cli {
-    /// Reject a set of --vary options that cannot be checked as a usage error.
+    /// Reject invalid check options before starting an adapter.
     pub fn validated(self) -> Result<Self, clap::Error> {
         if let Some(Action::Check {
             recipe: Recipe::Combinations { vary, .. },
         }) = &self.action
         {
             combinations(vary).map_err(|e| Self::command().error(ErrorKind::ValueValidation, e))?;
+        }
+        if let Some(Action::Check {
+            recipe: Recipe::Isolate { units, probes, .. },
+        }) = &self.action
+        {
+            crate::isolate::validate(units, *probes)
+                .map_err(|e| Self::command().error(ErrorKind::ValueValidation, e))?;
         }
         Ok(self)
     }
@@ -82,6 +89,9 @@ fn success() -> u8 {
 }
 fn failure() -> u8 {
     1
+}
+fn probe_count() -> usize {
+    64
 }
 fn count() -> u32 {
     100
@@ -238,6 +248,26 @@ pub enum Recipe {
         #[arg(last=true, required=true, num_args=1..)]
         command: Vec<String>,
     },
+    /// Isolate independent failures by testing groups of named units
+    #[command(
+        after_help = r#"Example: casework check isolate --units parse,sort,export -- node adapter.mjs
+Use only when a group fails exactly when at least one member fails alone.
+For each JSON line {"id":1,"input":["parse","sort"]}, flush {"id":1,"ok":true}
+or {"id":1,"ok":false,"reason":"..."}. The empty array must pass.
+Check unresolved before editing. Replay each isolated ID after a fix."#
+    )]
+    Isolate {
+        /// 1–128 unique comma-separated names in a stable order
+        #[arg(long, value_delimiter = ',', required = true)]
+        units: Vec<String>,
+        /// Search requests (1–10000), excluding control and fresh confirmations
+        #[arg(long, default_value_t = probe_count())]
+        #[serde(default = "probe_count")]
+        probes: usize,
+        /// Executable and arguments passed directly, without a shell
+        #[arg(last=true, required=true, num_args=1..)]
+        command: Vec<String>,
+    },
     /// Vary several named inputs together and find which ones a failure needs
     #[command(
         after_help = "Example: casework check combinations --vary valid=0,99,100 --vary invalid=0,1 -- node adapter.mjs\nThe first value of each input forms the control, which must pass. Plain integers are sent as JSON numbers and other values as strings.\nFor each line {\"id\":1,\"input\":{\"valid\":0,\"invalid\":0}}, return {\"id\":1,\"ok\":true} or {\"id\":1,\"ok\":false,\"reason\":\"...\"}. Flush each line."
@@ -266,6 +296,7 @@ impl Recipe {
             Self::OptionalDir { .. } => "optional-dir",
             Self::Boundary { .. } => "boundary",
             Self::Integers { .. } => "integers",
+            Self::Isolate { .. } => "isolate",
             Self::Combinations { .. } => "combinations",
         }
     }
@@ -274,6 +305,7 @@ impl Recipe {
             Self::OptionalDir { command, .. }
             | Self::Boundary { command, .. }
             | Self::Integers { command, .. }
+            | Self::Isolate { command, .. }
             | Self::Combinations { command, .. } => command,
         }
     }
