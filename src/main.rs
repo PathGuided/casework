@@ -205,7 +205,7 @@ fn home() -> Result<Value> {
         "purpose": "Check a program's behavior on small input changes and replay failures.",
         "savedCasesHere": saved.len(),
         "recent": saved.iter().take(3).map(|(_,id)|id).collect::<Vec<_>>(),
-        "data": ["edit — preview and export changes", "group — count identical rows"],
+        "data": ["columns — inspect field values", "edit — preview and export changes", "group — count identical rows"],
         "checks": [
             "optional-dir — empty vs absent",
             "boundary — below, at and above a maximum",
@@ -246,6 +246,9 @@ fn run(cli: Cli) -> Result<(u8, Value)> {
                 ),
                 "edit",
             );
+        }
+        Some(Action::Columns { file }) => {
+            return data::report(data::columns(&file, cli.full), "columns");
         }
         Some(Action::Group { file }) => return data::report(data::group(&file, cli.full), "group"),
         Some(Action::Check { recipe }) => recipe,

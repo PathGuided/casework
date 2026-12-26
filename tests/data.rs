@@ -106,3 +106,20 @@ fn grouping_counts_all_fields_independent_of_key_order_and_discloses_omissions()
     assert_eq!(full["groups"][5]["row"], json!({"b":"6"}));
     assert_eq!(full["omitted"], 0);
 }
+
+#[test]
+fn columns_discloses_missing_values_and_rejects_inconsistent_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows: Vec<_> = (0..9)
+        .map(|i| json!({"env":"test","id":i.to_string()}))
+        .collect();
+    rows.push(json!({"env":"test","id":"x".repeat(80)}));
+    fs::write(dir.path().join("rows"), serde_json::to_vec(&rows).unwrap()).unwrap();
+    let result = run(&dir, &["columns", "rows"], 0);
+    assert_eq!(result["columns"][0]["values"], json!(["test"]));
+    assert_eq!(result["columns"][1]["omitted"], 2);
+    let full = run(&dir, &["columns", "rows", "--full"], 0);
+    assert_eq!(full["columns"][1]["values"][9], "x".repeat(80));
+    fs::write(dir.path().join("rows"), r#"[{"a":"1"},{"b":"2"}]"#).unwrap();
+    run(&dir, &["columns", "rows"], 2);
+}

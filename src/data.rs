@@ -9,7 +9,7 @@ use serde::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     marker::PhantomData,
     path::Path,
@@ -98,6 +98,48 @@ fn matches(row: &Row, predicate: &Predicate) -> bool {
         .all(|(key, values)| values.contains(&row.0[key]))
 }
 
+fn schema(rows: &[Row]) -> Result<&Row> {
+    let first = rows.first().context("empty inventory has no schema")?;
+    ensure!(
+        rows.iter().all(|r| r.0.keys().eq(first.0.keys())),
+        "inconsistent inventory columns"
+    );
+    Ok(first)
+}
+
+// Independent column domains disclose no row-level associations.
+pub fn columns(file: &Path, full: bool) -> Result<Value> {
+    let rows: Vec<Row> = serde_json::from_slice(&read_file(file)?).context("invalid inventory")?;
+    let first = schema(&rows)?;
+    let mut columns = Vec::new();
+    let mut omitted = 0;
+    for key in first.0.keys() {
+        if !full && (columns.len() == 16 || key.len() > 128) {
+            break;
+        }
+        let values: BTreeSet<_> = rows.iter().map(|row| &row.0[key]).collect();
+        let sample: Vec<_> = values
+            .iter()
+            .filter(|s| full || s.len() <= 64)
+            .take(if full { values.len() } else { 8 })
+            .collect();
+        omitted += values.len() - sample.len();
+        columns.push(json!({"field":key,"values":sample,"omitted":values.len()-sample.len()}));
+    }
+    let hidden = first.0.len() - columns.len();
+    let mut result =
+        json!({"status":"columns","rows":rows.len(),"columns":columns,"omittedColumns":hidden});
+    if hidden + omitted > 0 {
+        result["help"] = json!([
+            "add --full for all distinct values",
+            "inspect the input file for row associations"
+        ]);
+    } else {
+        result["help"] = json!(["use casework edit --help to preview a selection"]);
+    }
+    Ok(result)
+}
+
 pub fn edit(
     file: &Path,
     plan_file: &Path,
@@ -121,11 +163,7 @@ pub fn edit(
         snapshot.is_none_or(|id| id == token),
         "inventory or plan changed, preview again"
     );
-    let first = rows.first().context("empty inventory has no schema")?;
-    ensure!(
-        rows.iter().all(|r| r.0.keys().eq(first.0.keys())),
-        "inconsistent inventory columns"
-    );
+    let first = schema(&rows)?;
     ensure!(
         first.0.contains_key(&plan.field),
         "unknown destination field"
