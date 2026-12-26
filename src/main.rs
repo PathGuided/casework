@@ -1,4 +1,5 @@
 mod cli;
+mod data;
 mod engine;
 mod fixture;
 mod process;
@@ -176,6 +177,7 @@ fn home() -> Value {
         "purpose": "Check a program's behavior on small input changes and replay failures.",
         "savedCasesHere": saved.len(),
         "recent": saved.iter().take(3).map(|(_,id)|id).collect::<Vec<_>>(),
+        "data": ["edit — preview and export changes", "group — count identical rows"],
         "checks": [
             "optional-dir — empty vs absent",
             "boundary — below, at and above a maximum",
@@ -197,6 +199,24 @@ fn run(cli: Cli) -> Result<(u8, Value)> {
     let mut previous = None;
     let recipe = match cli.action {
         None => return Ok((0, home())),
+        Some(Action::Edit {
+            file,
+            plan,
+            output,
+            snapshot,
+        }) => {
+            return data::report(
+                data::edit(
+                    &file,
+                    &plan,
+                    output.as_deref(),
+                    snapshot.as_deref(),
+                    cli.full,
+                ),
+                "edit",
+            );
+        }
+        Some(Action::Group { file }) => return data::report(data::group(&file, cli.full), "group"),
         Some(Action::Check { recipe }) => recipe,
         Some(Action::Run { file }) => {
             serde_json::from_slice(&read_file(&file)?).context("invalid recipe")?

@@ -43,6 +43,24 @@ pub enum Action {
         #[command(subcommand)]
         recipe: Recipe,
     },
+    /// Preview a batch edit on a JSON array of flat string records
+    #[command(
+        after_help = r#"A plan sets one field on the union of matching clauses. Example
+{"select":[{"where":{"env":["test"]},"except":{"ring":["gold"]}}],"field":"url","from":{"row":1,"field":"url"}}
+Use "value":"text" instead of "from" for a literal. Rows start at 1.
+Inspect with --full. To write a new file repeat with --snapshot TOKEN --output NEW."#
+    )]
+    Edit {
+        file: PathBuf,
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long, requires = "snapshot")]
+        output: Option<PathBuf>,
+        #[arg(long, requires = "output")]
+        snapshot: Option<String>,
+    },
+    /// Count identical records in a JSON array of flat string records
+    Group { file: PathBuf },
     /// Execute a trusted JSON recipe in the current working directory
     Run { file: PathBuf },
     /// Rerun a saved counterexample against the current code
