@@ -606,3 +606,111 @@ fn combinations_reject_ambiguous_inputs() {
     combinations(&dir, &many[1..], &source, 0);
     assert_eq!(run(&dir, &[], 0)["savedCasesHere"], 0);
 }
+
+// cargo test --locked isolate
+#[test]
+fn isolate_saves_each_witness_and_rechecks_the_whole_recipe() {
+    let dir = tempdir().unwrap();
+    let program = dir.path().join("probe.py");
+    fs::write(&program, rule("'b' in i or 'd' in i")).unwrap();
+    let result = run(
+        &dir,
+        &[
+            "check", "isolate", "--units", "a,b,c,d", "--", "python3", "-u", "probe.py",
+        ],
+        1,
+    );
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["scope"], "pooled");
+    assert_eq!(result["isolated"][0]["unit"], "b");
+    assert_eq!(result["isolated"][1]["unit"], "d");
+    assert_eq!(result["unresolved"], json!([]));
+    let requests = fs::read_to_string(dir.path().join("requests")).unwrap();
+    assert_eq!(result["requests"], requests.lines().count());
+    for item in result["isolated"].as_array().unwrap() {
+        let id = item["id"].as_str().unwrap();
+        let saved = run(&dir, &["inspect", id, "--full"], 0);
+        assert_eq!(saved["scope"], "singleton");
+        assert_eq!(saved["input"], json!([item["unit"]]));
+        assert_eq!(
+            saved["record"]["recipe"]["units"],
+            json!(["a", "b", "c", "d"])
+        );
+    }
+    let id = result["isolated"][0]["id"].as_str().unwrap();
+    fs::write(&program, rule("'d' in i")).unwrap();
+    assert_eq!(run(&dir, &["replay", id], 0)["scope"], "replay");
+    let recheck = run(&dir, &["recheck", id], 1);
+    assert_eq!(recheck["recheckOf"], id);
+    assert_eq!(recheck["failures"], 1);
+    assert_eq!(recheck["isolated"][0]["unit"], "d");
+    fs::write(&program, rule("False")).unwrap();
+    let passed = run(&dir, &["recheck", id], 0);
+    assert_eq!(passed["probes"], 1);
+    assert_eq!(passed["passingPools"], json!([["a", "b", "c", "d"]]));
+}
+
+#[test]
+fn isolate_budget_never_labels_an_untested_unit() {
+    let dir = tempdir().unwrap();
+    let check = |broken: &str| {
+        run(
+            &dir,
+            &[
+                "check",
+                "isolate",
+                "--units",
+                "a,b",
+                "--probes",
+                "2",
+                "--",
+                "python3",
+                "-u",
+                "-c",
+                &rule(broken),
+            ],
+            1,
+        )
+    };
+    let unknown = check("'b' in i");
+    assert_eq!(unknown["status"], "inconclusive");
+    assert_eq!(unknown["passingPools"], json!([["a"]]));
+    assert_eq!(unknown["unresolved"], json!(["b"]));
+    assert_eq!(unknown["isolated"], json!([]));
+    assert_eq!(unknown["probes"], 2);
+    let partial = check("'a' in i");
+    assert_eq!(partial["status"], "failed");
+    assert_eq!(partial["scope"], "partial");
+    assert_eq!(partial["isolated"][0]["unit"], "a");
+    assert_eq!(partial["unresolved"], json!(["b"]));
+}
+
+#[test]
+fn isolate_rejects_interactions_bad_controls_and_duplicate_names() {
+    let dir = tempdir().unwrap();
+    for broken in ["len(i)==2", "not i"] {
+        let result = run(
+            &dir,
+            &[
+                "check",
+                "isolate",
+                "--units",
+                "a,b",
+                "--",
+                "python3",
+                "-u",
+                "-c",
+                &rule(broken),
+            ],
+            1,
+        );
+        assert_eq!(result["status"], "inconclusive");
+    }
+    let invalid = run(
+        &dir,
+        &["check", "isolate", "--units", "a,a", "--", "unused"],
+        2,
+    );
+    assert_eq!(invalid["status"], "usage_error");
+    assert_eq!(run(&dir, &[], 0)["savedCasesHere"], 0);
+}

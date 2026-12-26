@@ -2,6 +2,7 @@ mod cli;
 mod data;
 mod engine;
 mod fixture;
+mod isolate;
 mod process;
 
 use anyhow::{Context, Result, ensure};
@@ -107,6 +108,7 @@ fn scope(recipe: &Recipe, cases: usize, failed: bool) -> &'static str {
         Recipe::OptionalDir { .. } => cases == 2,
         Recipe::Boundary { .. } => cases == 3,
         Recipe::Integers { .. } => false,
+        Recipe::Isolate { .. } => return "singleton",
         Recipe::Combinations { vary, .. } => combinations(vary).ok() == Some(cases as u64),
     };
     if complete {
@@ -210,18 +212,75 @@ fn home() -> Result<Value> {
             "optional-dir — empty vs absent",
             "boundary — below, at and above a maximum",
             "integers — generate and reduce JSON Lines cases",
-            "combinations — vary several named inputs together"
+            "combinations — vary several named inputs together",
+            "isolate — find independent failing units in groups"
         ],
         "help": [
             "casework check optional-dir --fixture <dir> --path <relative-dir> -- <command> {fixture}",
             "casework check boundary --limit <n> -- <command> {value}",
             "casework check integers --help",
             "casework check combinations --help",
+            "casework check isolate --help",
             "casework run <recipe.json>",
             "casework replay <id>",
             "casework recheck <id>"
         ]
     }))
+}
+
+fn pool_report(recipe: Recipe, report: isolate::Report, full: bool) -> Result<(u8, Value)> {
+    let cases = report.probes + 1;
+    let mut isolated = Vec::new();
+    let mut help = Vec::new();
+    for failure in report.failures {
+        let record = Record {
+            version: VERSION.into(),
+            recipe: recipe.clone(),
+            fixture_digest: None,
+            failure,
+            cases,
+        };
+        let id = save(&record)?;
+        let Input::Units(names) = &record.failure.input else {
+            unreachable!()
+        };
+        let reason = &record.failure.diagnostic;
+        isolated.push(json!({
+            "unit": names[0], "id": id,
+            "diagnostic": if full { reason.clone() } else { short(reason) }
+        }));
+        if help.is_empty() {
+            help.push(format!("casework replay {id}"));
+            help.push(format!("casework recheck {id}"));
+        }
+    }
+    let partial = !report.unresolved.is_empty();
+    let status = if !isolated.is_empty() {
+        "failed"
+    } else if partial {
+        "inconclusive"
+    } else {
+        "passed"
+    };
+    let mut result = json!({
+        "check": "isolate", "status": status, "scope": if partial { "partial" } else { "pooled" },
+        "cases": cases, "probes": report.probes, "failures": isolated.len(),
+        "isolated": isolated, "passingPools": report.passing, "unresolved": report.unresolved,
+        "requests": cases + 4 * isolated.len(),
+    });
+    if !isolated.is_empty() {
+        result["reproduced"] = json!("3/3");
+    }
+    if partial {
+        result["hint"] = json!(
+            "Probe budget exhausted. Increase --probes or check the unresolved units separately."
+        );
+        help.push("casework check isolate --help".into());
+    }
+    if !help.is_empty() {
+        result["help"] = json!(help);
+    }
+    Ok((u8::from(status != "passed"), result))
 }
 
 fn run(cli: Cli) -> Result<(u8, Value)> {
@@ -270,34 +329,40 @@ fn run(cli: Cli) -> Result<(u8, Value)> {
         }
     };
     let deadline = Instant::now() + Duration::from_millis(cli.timeout_ms);
-    let Outcome {
-        cases,
-        failure,
-        digest,
-    } = engine::run(
+    let outcome = engine::run(
         &recipe,
         replay.as_ref().map(|v| &v.1),
         expected_digest.as_deref(),
         deadline,
     )?;
-    let (code, mut result) = if let Some(failure) = failure {
-        let r = Record {
-            version: VERSION.into(),
-            recipe,
-            fixture_digest: digest,
-            failure,
+    let (code, mut result) = match outcome {
+        Outcome::Pools(report) => pool_report(recipe, report, cli.full)?,
+        Outcome::Single {
             cases,
-        };
-        let id = match &replay {
-            Some((id, _)) => id.clone(),
-            None => save(&r)?,
-        };
-        (1, finding(&id, &r, cli.full))
-    } else {
-        let mut v = json!({"status":"passed","check":recipe.name(),"cases":cases,"failures":0});
-        v["scope"] = json!(scope(&recipe, cases, false));
-        describe_combinations(&mut v, &recipe, cases, None);
-        (0, v)
+            failure,
+            digest,
+        } => {
+            if let Some(failure) = failure {
+                let r = Record {
+                    version: VERSION.into(),
+                    recipe,
+                    fixture_digest: digest,
+                    failure,
+                    cases,
+                };
+                let id = match &replay {
+                    Some((id, _)) => id.clone(),
+                    None => save(&r)?,
+                };
+                (1, finding(&id, &r, cli.full))
+            } else {
+                let mut v =
+                    json!({"status":"passed","check":recipe.name(),"cases":cases,"failures":0});
+                v["scope"] = json!(scope(&recipe, cases, false));
+                describe_combinations(&mut v, &recipe, cases, None);
+                (0, v)
+            }
+        }
     };
     if let Some(id) = recheck {
         result["recheckOf"] = json!(id);
