@@ -50,7 +50,7 @@ The [AXI principles](https://github.com/kunchenguid/axi/blob/15742d1e10b0e04949e
 | 7–8. Discovery | No arguments gave live local history, checks and example commands. No session integration was present in this source tree. Two local builds reported 0.1.0 and only one understood combinations. | Probe `casework check combinations --help` before generating a recipe. Keep any session hint opt-in and small. |
 | 9–10. Next action and help | Findings offered replay and full inspection. Successful replay exposed `replayOf` and counts but no next command. Subcommand help included the adapter protocol. | Prioritize scope and a next action on successful replay. Preserve the original search command at the call site today. |
 
-For combinations, a proposed compact response after the partial fix is below. The current CLI has no `recheck` command. Such a command would have to run the trusted saved recipe with its original budget and seed, then report actual coverage.
+The tested revision lacked a `recheck` command. The current [CLI](../../README.md#interpret-the-result) implements the proposal below with the next command in `help`. It reruns the trusted saved recipe with its original budget and seed, then reports actual coverage. The historical byte counts and history access observations above apply to the tested revision.
 
 ```text
 status: passed
