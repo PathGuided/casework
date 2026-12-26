@@ -91,6 +91,38 @@ fn refuses_ambiguous_or_unbounded_edits() {
     run(&dir, &args, 2);
 }
 
+// cargo test --test data edit_limits_the_final_inventory
+#[test]
+fn edit_limits_the_final_inventory() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = json!([{"x":""},{"x":"a".repeat(180_000)}]);
+    let value = "b".repeat(100_000);
+    let plan = json!({"select":[{"where":{}}],"field":"x","value":value});
+    fs::write(dir.path().join("rows"), rows.to_string()).unwrap();
+    fs::write(dir.path().join("plan"), plan.to_string()).unwrap();
+
+    // The first replacement alone would exceed 256 KiB. The second shrinks the file.
+    let preview = run(&dir, &["edit", "rows", "--plan", "plan"], 0);
+    assert_eq!(preview["rows"], json!([1, 2]));
+    run(
+        &dir,
+        &[
+            "edit",
+            "rows",
+            "--plan",
+            "plan",
+            "--snapshot",
+            preview["snapshot"].as_str().unwrap(),
+            "--output",
+            "new",
+        ],
+        0,
+    );
+    let exported: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("new")).unwrap()).unwrap();
+    assert_eq!(exported, json!([{"x":value},{"x":value}]));
+}
+
 #[test]
 fn grouping_counts_all_fields_independent_of_key_order_and_discloses_omissions() {
     let dir = tempfile::tempdir().unwrap();

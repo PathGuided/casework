@@ -191,25 +191,24 @@ pub fn edit(
             .clone(),
         _ => anyhow::bail!("use exactly one of value or from"),
     };
-    // Bound expansion even when copying a large value to thousands of rows.
-    let mut size = serde_json::to_vec(&rows)?.len();
-    let value_size = serde_json::to_vec(&value)?.len();
+    // Later rows can shrink. Measure the whole edit before copying a large value.
+    let mut size = serde_json::to_vec(&rows)?.len() as u64;
+    let value_size = serde_json::to_vec(&value)?.len() as u64;
     let mut matched = 0;
     let mut changed = Vec::new();
-    for (index, row) in rows.iter_mut().enumerate() {
+    for (index, row) in rows.iter().enumerate() {
         if plan.select.iter().any(|c| {
             matches(row, &c.include) && !c.except.as_ref().is_some_and(|p| matches(row, p))
         }) {
             matched += 1;
-            let old = row.0.get_mut(&plan.field).unwrap();
+            let old = &row.0[&plan.field];
             if old != &value {
-                size = size - serde_json::to_vec(old)?.len() + value_size;
-                ensure!(size <= 262144, "expanded inventory exceeds 256 KiB");
+                size = size - serde_json::to_vec(old)?.len() as u64 + value_size;
                 changed.push(index + 1);
-                old.clone_from(&value);
             }
         }
     }
+    ensure!(size <= 262144, "expanded inventory exceeds 256 KiB");
     let shown = if full {
         changed.len()
     } else {
@@ -221,6 +220,10 @@ pub fn edit(
     });
     if let Some(path) = output {
         ensure!(snapshot.is_some(), "preview first");
+        for number in changed {
+            let old = rows[number - 1].0.get_mut(&plan.field).unwrap();
+            old.clone_from(&value);
+        }
         let mut tmp = NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
         serde_json::to_writer(tmp.as_file_mut(), &rows)?;
         tmp.persist_noclobber(path)
