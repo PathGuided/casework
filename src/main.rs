@@ -1,4 +1,5 @@
 mod cli;
+mod data;
 mod engine;
 mod fixture;
 mod process;
@@ -84,6 +85,10 @@ fn load(id: &str) -> Result<Record> {
         "case requires Casework {}",
         record.version
     );
+    ensure!(
+        !matches!(record.recipe, Recipe::OptionalDir { .. }) || record.fixture_digest.is_some(),
+        "saved case has no fixture digest, run a fresh check"
+    );
     Ok(record)
 }
 
@@ -95,11 +100,30 @@ fn short(s: &str) -> String {
     text
 }
 
+// A run can stop at the first failure. Integer draws may repeat, so the
+// number of requests cannot establish coverage of the integer range.
+fn scope(recipe: &Recipe, cases: usize, failed: bool) -> &'static str {
+    let complete = match recipe {
+        Recipe::OptionalDir { .. } => cases == 2,
+        Recipe::Boundary { .. } => cases == 3,
+        Recipe::Integers { .. } => false,
+        Recipe::Combinations { vary, .. } => combinations(vary).ok() == Some(cases as u64),
+    };
+    if complete {
+        "complete"
+    } else if failed {
+        "partial"
+    } else {
+        "sampled"
+    }
+}
+
 fn finding(id: &str, r: &Record, full: bool) -> Value {
     let mut v = json!({
         "status": "failed",
         "id": id,
         "check": r.recipe.name(),
+        "scope": scope(&r.recipe, r.cases, true),
         "cases": r.cases,
         "reproduced": "3/3",
         "input": r.failure.input,
@@ -149,12 +173,17 @@ fn describe_combinations(v: &mut Value, recipe: &Recipe, run: usize, input: Opti
     };
 }
 
-fn home() -> Value {
+fn home() -> Result<Value> {
     let mut saved = Vec::new();
-    if let Ok(dir) = state_dir()
-        && let Ok(entries) = fs::read_dir(dir)
-    {
-        for entry in entries.flatten() {
+    let dir = state_dir()?;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => Some(entries),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err).context("cannot list cases, check CASEWORK_HOME"),
+    };
+    if let Some(entries) = entries {
+        for entry in entries {
+            let entry = entry.context("cannot read case history")?;
             let p = entry.path();
             if p.extension().is_some_and(|s| s == "json")
                 && let Some(id) = p.file_stem().and_then(|s| s.to_str())
@@ -169,13 +198,14 @@ fn home() -> Value {
         }
     }
     saved.sort_unstable_by(|a, b| b.cmp(a));
-    json!({
+    Ok(json!({
         "tool": "casework",
         "version": VERSION,
         "executable": env::current_exe().ok(),
         "purpose": "Check a program's behavior on small input changes and replay failures.",
         "savedCasesHere": saved.len(),
         "recent": saved.iter().take(3).map(|(_,id)|id).collect::<Vec<_>>(),
+        "data": ["columns — inspect field values", "edit — preview and export changes", "group — count identical rows"],
         "checks": [
             "optional-dir — empty vs absent",
             "boundary — below, at and above a maximum",
@@ -188,15 +218,39 @@ fn home() -> Value {
             "casework check integers --help",
             "casework check combinations --help",
             "casework run <recipe.json>",
-            "casework replay <id>"
+            "casework replay <id>",
+            "casework recheck <id>"
         ]
-    })
+    }))
 }
 
 fn run(cli: Cli) -> Result<(u8, Value)> {
-    let mut previous = None;
+    let mut replay = None;
+    let mut recheck = None;
+    let mut expected_digest = None;
     let recipe = match cli.action {
-        None => return Ok((0, home())),
+        None => return Ok((0, home()?)),
+        Some(Action::Edit {
+            file,
+            plan,
+            output,
+            snapshot,
+        }) => {
+            return data::report(
+                data::edit(
+                    &file,
+                    &plan,
+                    output.as_deref(),
+                    snapshot.as_deref(),
+                    cli.full,
+                ),
+                "edit",
+            );
+        }
+        Some(Action::Columns { file }) => {
+            return data::report(data::columns(&file, cli.full), "columns");
+        }
+        Some(Action::Group { file }) => return data::report(data::group(&file, cli.full), "group"),
         Some(Action::Check { recipe }) => recipe,
         Some(Action::Run { file }) => {
             serde_json::from_slice(&read_file(&file)?).context("invalid recipe")?
@@ -204,7 +258,14 @@ fn run(cli: Cli) -> Result<(u8, Value)> {
         Some(Action::Inspect { id }) => return Ok((0, finding(&id, &load(&id)?, cli.full))),
         Some(Action::Replay { id }) => {
             let record = load(&id)?;
-            previous = Some((id, record.failure.input, record.fixture_digest));
+            expected_digest = record.fixture_digest;
+            replay = Some((id, record.failure.input));
+            record.recipe
+        }
+        Some(Action::Recheck { id }) => {
+            let record = load(&id)?;
+            expected_digest = record.fixture_digest;
+            recheck = Some(id);
             record.recipe
         }
     };
@@ -215,8 +276,8 @@ fn run(cli: Cli) -> Result<(u8, Value)> {
         digest,
     } = engine::run(
         &recipe,
-        previous.as_ref().map(|v| &v.1),
-        previous.as_ref().and_then(|v| v.2.as_deref()),
+        replay.as_ref().map(|v| &v.1),
+        expected_digest.as_deref(),
         deadline,
     )?;
     let (code, mut result) = if let Some(failure) = failure {
@@ -227,17 +288,25 @@ fn run(cli: Cli) -> Result<(u8, Value)> {
             failure,
             cases,
         };
-        let id = match &previous {
-            Some((id, ..)) => id.clone(),
+        let id = match &replay {
+            Some((id, _)) => id.clone(),
             None => save(&r)?,
         };
         (1, finding(&id, &r, cli.full))
     } else {
         let mut v = json!({"status":"passed","check":recipe.name(),"cases":cases,"failures":0});
+        v["scope"] = json!(scope(&recipe, cases, false));
         describe_combinations(&mut v, &recipe, cases, None);
         (0, v)
     };
-    if let Some((id, _, _)) = previous {
+    if let Some(id) = recheck {
+        result["recheckOf"] = json!(id);
+    }
+    if let Some((id, _)) = replay {
+        result["scope"] = json!("replay");
+        if code == 0 {
+            result["help"] = json!([format!("casework recheck {id}")]);
+        }
         result["replayOf"] = json!(id);
         // A replay does not rerun the smaller combinations, and the program may
         // have changed since they passed.

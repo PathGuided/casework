@@ -13,7 +13,7 @@ pub struct Cli {
     /// Emit a single JSON object instead of compact TOON
     #[arg(long, global = true)]
     pub json: bool,
-    /// Include the entire stored diagnostic and command
+    /// Show the full finding, changed row list, column values or groups
     #[arg(long, global = true)]
     pub full: bool,
     /// Wall time for all target executions including confirmation
@@ -43,10 +43,36 @@ pub enum Action {
         #[command(subcommand)]
         recipe: Recipe,
     },
+    /// Preview a batch edit on a JSON array of flat string records
+    #[command(
+        after_help = r#"A plan sets one field on the union of matching clauses. Example
+{"select":[{"where":{"env":["test"]},"except":{"ring":["gold"]}}],"field":"url","from":{"row":1,"field":"url"}}
+Use "value":"text" instead of "from" for a literal. Rows start at 1.
+Inspect with --full. To write a new file repeat with --snapshot TOKEN --output NEW."#
+    )]
+    Edit {
+        /// JSON array with consistent columns
+        file: PathBuf,
+        /// JSON selection and replacement
+        #[arg(long)]
+        plan: PathBuf,
+        /// Create this new file without replacing existing data
+        #[arg(long, requires = "snapshot")]
+        output: Option<PathBuf>,
+        /// Inventory and plan token from preview
+        #[arg(long, requires = "output")]
+        snapshot: Option<String>,
+    },
+    /// List inventory columns and distinct values before choosing a selector
+    Columns { file: PathBuf },
+    /// Count identical records in a JSON array of flat string records
+    Group { file: PathBuf },
     /// Execute a trusted JSON recipe in the current working directory
     Run { file: PathBuf },
     /// Rerun a saved counterexample against the current code
     Replay { id: String },
+    /// Rerun the trusted saved recipe with its original case budget and seed
+    Recheck { id: String },
     /// Show a saved counterexample without running its command
     Inspect { id: String },
 }

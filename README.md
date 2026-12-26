@@ -56,8 +56,8 @@ The first run should report input `50`, expected exit `0`, actual exit `1`
 and a case ID. Casework runs the control and the failing example three
 times in total before saving a finding. After editing the application, run
 `casework replay <id>` from the same directory. A successful replay covers
-the saved input and its control. Rerun the original check for full coverage
-of this boundary.
+the saved input and its control. Run `casework recheck <id>` to repeat the
+original search and cover all three boundary values after the fix.
 
 ### Pick a check
 
@@ -78,8 +78,8 @@ casework check optional-dir --fixture sample --path attachments \
 
 Casework preserves the fixture's directory name and gives the target a new
 copy each time. It rejects links, special files and populated optional
-directories. A changed fixture invalidates replay. Keep temporary files and
-Casework state outside the source fixture.
+directories. A changed fixture invalidates both replay and recheck. Keep
+temporary files and Casework state outside the source fixture.
 
 For both direct checks, `--` separates options from the target executable
 and its arguments. Casework substitutes the placeholder directly in the
@@ -169,6 +169,20 @@ when `combinations.run` equals `combinations.total`.
 | `inconclusive` | 1 | The control failed, results varied, or execution could not finish. |
 | `usage_error` | 2 | Fix the command syntax. |
 
+Read `scope` alongside `status` on a pass or a finding.
+
+| Scope | Inputs exercised |
+| --- | --- |
+| `replay` | The control and one saved counterexample. Follow the suggested `casework recheck <id>` after a pass. |
+| `complete` | Both directory variants, all three boundary inputs or every combination in the declared grid. |
+| `sampled` | A passing integer search or a passing subset of combinations. Integer draws may repeat. |
+| `partial` | A failure stopped the search without establishing full coverage. |
+
+Recheck uses the saved recipe, including its case budget and seed. A recheck
+can still sample inputs or stop at a failure. Its result identifies the original
+case in `recheckOf`. A different failure gets its own ID. The original case
+remains available for replay.
+
 Default output uses compact [TOON](https://toonformat.dev/). Use `--json`
 before `--` for automation. The `cases` count includes controls and reduction
 attempts in the first run, excluding confirmation runs. Use
@@ -177,7 +191,7 @@ without executing it. Inspection exits 0 on success and shows the original
 finding. Use `--timeout-ms` to change the 10-second execution budget for the
 whole check, up to 300 seconds. Each command has `--help`.
 
-### Local data and execution
+## Local data and execution
 
 Casework runs trusted commands with your environment and working directory.
 Fixture copying protects the input passed through `{fixture}`. The target
@@ -189,8 +203,86 @@ stream for exit checks. Avoid secrets in arguments or output. Records are
 scoped to the working directory under `$CASEWORK_HOME`, defaulting to
 `$XDG_STATE_HOME/casework` or `$HOME/.local/state/casework`. For an ephemeral
 session set `CASEWORK_HOME` to an absolute private scratch directory and
-remove it when finished. Replay uses the current program and environment
-with the saved arguments and the same Casework version.
+remove it when finished. With no arguments, a missing history directory gives
+zero saved cases. An unreadable directory gives `inconclusive`.
+
+Replay and recheck execute the saved command with the current program and
+environment. Only run trusted cases. Both require the same Casework version.
+The timeout applies per invocation. Pass `--timeout-ms` again to override it.
+
+## Edit and group JSON records
+
+Use `casework edit` when several records need the same setting. It previews a
+plan without writing anything. Export always creates a new file. Use
+`casework group` to count identical records before investigating a repeated
+failure. These data commands accept a JSON array of objects with string values.
+Each input file and the exported inventory must fit in 256 KiB.
+
+Start with `casework columns rows.json` to see field names and distinct
+values. It shows up to 16 fields and eight values per field in sorted order,
+stopping before a field name over 128 bytes and skipping values over 64 bytes.
+Check `omittedColumns` and each field's `omitted` count. Use `--full` to
+remove those limits. Read the original rows when the task depends on which
+values occur together. Like grouping, this displays actual data.
+
+For example, save this array as `rows.json`.
+
+```json
+[
+  {"env":"stable","ring":"gold","image":"app-24"},
+  {"env":"test","ring":"blue","image":"app-23"},
+  {"env":"test","ring":"gold","image":"app-22"}
+]
+```
+
+Save this plan as `plan.json` to copy the image from row 1 to test records
+outside the gold ring. Use `"value":"app-24"` in place of `"from"` for a
+literal.
+
+```json
+{
+  "field": "image",
+  "from": {"row": 1, "field": "image"},
+  "select": [{"where": {"env": ["test"]}, "except": {"ring": ["gold"]}}]
+}
+```
+
+```sh
+casework edit rows.json --plan plan.json
+# Use the snapshot from the preview after checking the affected rows.
+casework edit rows.json --plan plan.json --snapshot "$SNAPSHOT" --output next.json
+casework group next.json --full
+```
+
+The preview reports one match, one change and row 2. Each clause matches
+all keys and any listed exact string per key. An empty map matches every
+row. Exclusions apply only to their own clause. Matching any remaining
+clause selects the row once. All rows must have the same fields. All reads
+use the original inventory. Invalid fields, duplicate keys, empty choices
+and an unknown source reject the plan.
+
+The preview lists up to five changed row numbers, starting at 1. Use
+`--full` for all changed numbers. Review zero matches and unexpectedly
+large counts before export. A snapshot identifies the exact input and
+plan bytes. Even a formatting change requires another preview. Export
+preserves array order and writes compact JSON with sorted object keys.
+The snapshot guards against stale input. The caller still decides whether
+the requested change is correct and whether to adopt the new file.
+
+Grouping preserves first occurrence order and compares every key and value.
+The default shows up to five groups, stopping before any row over 512
+serialized bytes. Check `omitted` before using the counts. Use `--full`
+to get every group. Group output includes record contents, so only use
+records appropriate for the current context.
+
+Data commands exit 0 with `columns`, `preview`, `exported` or `grouped` and 2 on error.
+Use `--json` when parsing results programmatically.
+
+## Research
+
+The [agent tool evaluation](research/agent-tools/README.md) demonstrates how a
+partial repair can pass replay while a second defect remains. It compares
+three checks on four seeded defects and reviews the CLI against AXI.
 
 ## License
 
