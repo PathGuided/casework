@@ -47,6 +47,8 @@ pub enum Action {
     Run { file: PathBuf },
     /// Rerun a saved counterexample against the current code
     Replay { id: String },
+    /// Rerun the trusted saved recipe with its original case budget and seed
+    Recheck { id: String },
     /// Show a saved counterexample without running its command
     Inspect { id: String },
 }

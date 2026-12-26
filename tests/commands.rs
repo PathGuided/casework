@@ -21,6 +21,16 @@ fn run(dir: &TempDir, argv: &[&str], code: i32) -> Value {
 }
 
 #[test]
+fn empty_history_and_an_unusable_state_location_are_distinct() {
+    let dir = tempdir().unwrap();
+    assert_eq!(run(&dir, &[], 0)["savedCasesHere"], 0);
+    fs::write(dir.path().join("state"), "not a directory").unwrap();
+    let err = run(&dir, &[], 1);
+    assert_eq!(err["status"], "inconclusive");
+    assert!(err.get("savedCasesHere").is_none());
+}
+
+#[test]
 fn optional_directory_preserves_source_and_replays_after_fix() {
     let dir = tempdir().unwrap();
     let fixture = dir.path().join("my example");
@@ -71,7 +81,9 @@ fn optional_directory_preserves_source_and_replays_after_fix() {
         run(&dir, &["inspect", id, "--full"], 0)["record"]["failure"]["actual"],
         6
     );
+    assert_eq!(run(&dir, &["recheck", id], 0)["scope"], "complete");
     fs::write(fixture.join("document"), "new input").unwrap();
+    assert_eq!(run(&dir, &["recheck", id], 1)["status"], "inconclusive");
     assert_eq!(run(&dir, &["replay", id], 1)["status"], "inconclusive");
 }
 
@@ -137,6 +149,37 @@ fn boundary_applies_inclusive_limit_and_catches_off_by_one() {
     assert_eq!(after["input"], 11);
     assert_eq!(after["expected"], 1);
     assert_eq!(after["actual"], 0);
+}
+
+#[test]
+fn recheck_after_partial_repair_saves_the_second_failure_separately() {
+    let dir = tempdir().unwrap();
+    let program = dir.path().join("accept");
+    fs::write(&program, r#"test "$1" -ne 10"#).unwrap();
+    let first = run(
+        &dir,
+        &[
+            "check", "boundary", "--limit", "10", "--", "sh", "accept", "{value}",
+        ],
+        1,
+    );
+    assert_eq!(first["scope"], "partial");
+    let id = first["id"].as_str().unwrap();
+    fs::write(&program, "exit 0").unwrap();
+    let replay = run(&dir, &["replay", id], 0);
+    assert_eq!(replay["scope"], "replay");
+    assert_eq!(replay["help"], json!([format!("casework recheck {id}")]));
+    let second = run(&dir, &["recheck", id], 1);
+    assert_eq!(second["recheckOf"], id);
+    assert_eq!(second["input"], 11);
+    let other = second["id"].as_str().unwrap();
+    assert_ne!(id, other);
+    assert_eq!(run(&dir, &["inspect", id], 0)["input"], 10);
+    assert_eq!(run(&dir, &["inspect", other], 0)["input"], 11);
+    fs::write(&program, r#"test "$1" -le 10"#).unwrap();
+    let final_run = run(&dir, &["recheck", id], 0);
+    assert_eq!(final_run["cases"], 3);
+    assert_eq!(final_run["scope"], "complete");
 }
 
 #[test]
@@ -246,6 +289,7 @@ with open("inputs","w") as f:
 "#,
             0,
         );
+        assert_eq!(out["scope"], "sampled");
         assert_eq!(out["cases"], 22);
         fs::read_to_string(dir.path().join("inputs")).unwrap()
     };
@@ -363,12 +407,17 @@ for line in sys.stdin:
     assert_eq!(fail["control"], json!({"valid":0,"invalid":0}));
     let id = fail["id"].as_str().unwrap();
     let replay = run(&dir, &["replay", id], 1);
+    assert_eq!(replay["scope"], "replay");
+    assert!(replay.get("needed").is_none());
     assert_eq!(replay["input"], fail["input"]);
     assert_eq!(replay["cases"], 2);
     write("[r for r in rows if r][:100]");
     let replay = run(&dir, &["replay", id], 0);
     assert_eq!(replay["combinations"], json!({"run":2,"total":10}));
     assert_eq!(check(0)["combinations"], json!({"run":10,"total":10}));
+    let recheck = run(&dir, &["recheck", id], 0);
+    assert_eq!(recheck["scope"], "complete");
+    assert_eq!(recheck["combinations"], json!({"run":10,"total":10}));
 }
 
 #[test]
@@ -454,6 +503,42 @@ fn limited_combinations_are_repeatable_distinct_and_reported() {
     // One less than full coverage, then more than full coverage.
     assert_eq!(sample("62").len(), 63);
     assert_eq!(sample("100").len(), 64);
+}
+
+#[test]
+fn recheck_preserves_the_seed_and_limited_search_budget() {
+    let dir = tempdir().unwrap();
+    let program = dir.path().join("check.py");
+    let log = dir.path().join("requests");
+    fs::write(&program, rule("any(i.values())")).unwrap();
+    let first = run(
+        &dir,
+        &[
+            "check",
+            "combinations",
+            "--cases",
+            "2",
+            "--seed",
+            "91",
+            "--vary",
+            "a=0,1,2,3",
+            "--vary",
+            "b=0,1,2,3",
+            "--",
+            "python3",
+            "-u",
+            "check.py",
+        ],
+        1,
+    );
+    let before = fs::read_to_string(&log).unwrap();
+    fs::remove_file(&log).unwrap();
+    fs::write(&program, rule("False")).unwrap();
+    let recheck = run(&dir, &["recheck", first["id"].as_str().unwrap()], 0);
+    assert_eq!(recheck["scope"], "sampled");
+    assert_eq!(recheck["combinations"], json!({"run":3,"total":16}));
+    let after = fs::read_to_string(&log).unwrap();
+    assert_eq!(before.lines().nth(1), after.lines().nth(1));
 }
 
 #[test]

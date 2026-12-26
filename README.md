@@ -56,8 +56,8 @@ The first run should report input `50`, expected exit `0`, actual exit `1`
 and a case ID. Casework runs the control and the failing example three
 times in total before saving a finding. After editing the application, run
 `casework replay <id>` from the same directory. A successful replay covers
-the saved input and its control. Rerun the original check for full coverage
-of this boundary.
+the saved input and its control. Run `casework recheck <id>` to repeat the
+original search and cover all three boundary values after the fix.
 
 ### Pick a check
 
@@ -78,8 +78,8 @@ casework check optional-dir --fixture sample --path attachments \
 
 Casework preserves the fixture's directory name and gives the target a new
 copy each time. It rejects links, special files and populated optional
-directories. A changed fixture invalidates replay. Keep temporary files and
-Casework state outside the source fixture.
+directories. A changed fixture invalidates both replay and recheck. Keep
+temporary files and Casework state outside the source fixture.
 
 For both direct checks, `--` separates options from the target executable
 and its arguments. Casework substitutes the placeholder directly in the
@@ -169,6 +169,20 @@ when `combinations.run` equals `combinations.total`.
 | `inconclusive` | 1 | The control failed, results varied, or execution could not finish. |
 | `usage_error` | 2 | Fix the command syntax. |
 
+Read `scope` alongside `status` on a pass or a finding.
+
+| Scope | Inputs exercised |
+| --- | --- |
+| `replay` | The control and one saved counterexample. Follow the suggested `casework recheck <id>` after a pass. |
+| `complete` | Both directory variants, all three boundary inputs or every combination in the declared grid. |
+| `sampled` | A passing integer search or a passing subset of combinations. Integer draws may repeat. |
+| `partial` | A failure stopped the search without establishing full coverage. |
+
+Recheck uses the saved recipe, including its case budget and seed. A recheck
+can still sample inputs or stop at a failure. Its result identifies the original
+case in `recheckOf`. A different failure gets its own ID. The original case
+remains available for replay.
+
 Default output uses compact [TOON](https://toonformat.dev/). Use `--json`
 before `--` for automation. The `cases` count includes controls and reduction
 attempts in the first run, excluding confirmation runs. Use
@@ -189,8 +203,12 @@ stream for exit checks. Avoid secrets in arguments or output. Records are
 scoped to the working directory under `$CASEWORK_HOME`, defaulting to
 `$XDG_STATE_HOME/casework` or `$HOME/.local/state/casework`. For an ephemeral
 session set `CASEWORK_HOME` to an absolute private scratch directory and
-remove it when finished. Replay uses the current program and environment
-with the saved arguments and the same Casework version.
+remove it when finished. With no arguments, a missing history directory gives
+zero saved cases. An unreadable directory gives `inconclusive`.
+
+Replay and recheck execute the saved command with the current program and
+environment. Only run trusted cases. Both require the same Casework version.
+The timeout applies per invocation. Pass `--timeout-ms` again to override it.
 
 ## Research
 
