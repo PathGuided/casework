@@ -192,6 +192,12 @@ session set `CASEWORK_HOME` to an absolute private scratch directory and
 remove it when finished. Replay uses the current program and environment
 with the saved arguments and the same Casework version.
 
+## Research
+
+The [agent tool evaluation](research/agent-tools/README.md) demonstrates how a
+partial repair can pass replay while a second defect remains. It compares
+three checks on four seeded defects and reviews the CLI against AXI.
+
 ## License
 
 [MIT](LICENSE)
