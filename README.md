@@ -324,6 +324,30 @@ records appropriate for the current context.
 Data commands exit 0 with `columns`, `preview`, `exported` or `grouped` and 2 on error.
 Use `--json` when parsing results programmatically.
 
+## Latency budgets and deterministic security scans
+
+Casework also provides two zero-setup evaluation commands whose `--json` outputs
+feed directly into `@pathguided/verification-planning` multi-modal receipts:
+
+```sh
+# Measure p50/p95/p99 latency against explicit budgets and an optional baseline
+casework --json latency --samples 20 --warmup 2 --p95-ms 150 \
+  --baseline main-latency.json -- node bench.mjs
+
+# Scan source files for hardcoded secrets, disabled TLS verification, and risky sinks
+casework --json security --root . --fail-on high
+```
+
+`casework latency` runs the command directly (no shell) across warmup and measured
+iterations, computes exact percentiles (`minMs`, `meanMs`, `p50Ms`, `p95Ms`,
+`p99Ms`, `maxMs`), compares against `--baseline`, and exits 1 if any sample exits
+unexpectedly or exceeds a configured budget.
+
+`casework security` scans UTF-8 source files under `--root` (or `--files`),
+redacts matched secret literals before printing excerpts, supports auditable inline
+`casework-ignore: <rule-id>` comments (reported in `ignoredCount`), and exits 1
+whenever any finding meets or exceeds `--fail-on`.
+
 ## Research
 
 The [agent tool evaluation](research/agent-tools/README.md) demonstrates how a
