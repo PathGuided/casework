@@ -3,7 +3,9 @@ mod data;
 mod engine;
 mod fixture;
 mod isolate;
+mod latency;
 mod process;
+mod security;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, error::ErrorKind};
@@ -213,7 +215,9 @@ fn home() -> Result<Value> {
             "boundary — below, at and above a maximum",
             "integers — generate and reduce JSON Lines cases",
             "combinations — vary several named inputs together",
-            "isolate — find independent failing units in groups"
+            "isolate — find independent failing units in groups",
+            "latency — measure p50/p95/p99 latency against budgets and baselines",
+            "security — deterministic secret, TLS, and risky-sink audit"
         ],
         "help": [
             "casework check optional-dir --fixture <dir> --path <relative-dir> -- <command> {fixture}",
@@ -310,6 +314,49 @@ fn run(cli: Cli) -> Result<(u8, Value)> {
             return data::report(data::columns(&file, cli.full), "columns");
         }
         Some(Action::Group { file }) => return data::report(data::group(&file, cli.full), "group"),
+        Some(Action::Latency {
+            samples,
+            warmup,
+            expect_exit,
+            p50_ms,
+            p95_ms,
+            p99_ms,
+            max_ms,
+            baseline,
+            command,
+        }) => {
+            let deadline = Instant::now() + Duration::from_millis(cli.timeout_ms);
+            return latency::run(
+                latency::LatencyConfig {
+                    samples,
+                    warmup,
+                    expect_exit,
+                    p50_ms,
+                    p95_ms,
+                    p99_ms,
+                    max_ms,
+                    baseline: baseline.as_deref(),
+                    command: &command,
+                    full: cli.full,
+                },
+                deadline,
+            );
+        }
+        Some(Action::Security {
+            root,
+            files,
+            fail_on,
+            ignore_rule,
+        }) => {
+            let threshold = security::Severity::parse(&fail_on)?;
+            return security::run(security::SecurityConfig {
+                root: &root,
+                files: &files,
+                fail_on: threshold,
+                ignore_rules: &ignore_rule,
+                full: cli.full,
+            });
+        }
         Some(Action::Check { recipe }) => recipe,
         Some(Action::Run { file }) => {
             serde_json::from_slice(&read_file(&file)?).context("invalid recipe")?

@@ -50,6 +50,57 @@ pub enum Action {
         #[command(subcommand)]
         recipe: Recipe,
     },
+    /// Measure command latency percentiles (p50/p95/p99) against explicit budgets and an optional baseline
+    #[command(
+        after_help = "Example: casework latency --samples 20 --warmup 2 --p95-ms 150 -- node bench.mjs"
+    )]
+    Latency {
+        /// Measured iterations (1–1000)
+        #[arg(long, default_value_t = 10)]
+        samples: usize,
+        /// Unmeasured warmup runs (0–100)
+        #[arg(long, default_value_t = 1)]
+        warmup: usize,
+        /// Expected process exit code for every run
+        #[arg(long, default_value_t = 0)]
+        expect_exit: u8,
+        /// Maximum allowed p50 latency in milliseconds
+        #[arg(long)]
+        p50_ms: Option<f64>,
+        /// Maximum allowed p95 latency in milliseconds
+        #[arg(long)]
+        p95_ms: Option<f64>,
+        /// Maximum allowed p99 latency in milliseconds
+        #[arg(long)]
+        p99_ms: Option<f64>,
+        /// Maximum allowed worst-case sample latency in milliseconds
+        #[arg(long)]
+        max_ms: Option<f64>,
+        /// Optional prior `casework latency --json` file to compute regression deltas against
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        /// Executable and arguments passed directly, without a shell
+        #[arg(last = true, required = true, num_args = 1..)]
+        command: Vec<String>,
+    },
+    /// Scan source files for hardcoded secrets, disabled TLS verification, and risky sinks
+    #[command(
+        after_help = "Example: casework security --root . --fail-on high --json"
+    )]
+    Security {
+        /// Root directory to scan (defaults to current working directory)
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Optional explicit file list (relative to --root or absolute)
+        #[arg(long, value_delimiter = ',')]
+        files: Vec<PathBuf>,
+        /// Minimum severity that fails the check (critical, high, medium, low)
+        #[arg(long, default_value = "high")]
+        fail_on: String,
+        /// Rule IDs to ignore explicitly (comma-separated)
+        #[arg(long, value_delimiter = ',')]
+        ignore_rule: Vec<String>,
+    },
     /// Preview a batch edit on a JSON array of flat string records
     #[command(
         after_help = r#"A plan sets one field on the union of matching clauses. Example
