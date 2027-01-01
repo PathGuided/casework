@@ -69,6 +69,50 @@ fn latency_fails_closed_when_budget_is_exceeded() {
     assert_eq!(out["status"], "failed");
     assert!(!out["breaches"].as_array().unwrap().is_empty());
     assert_eq!(out["breaches"][0]["metric"], "p95Ms");
+    assert_eq!(out["budget"]["p95Ms"], 0.001);
+    assert_eq!(out["breaches"][0]["budgetMs"], 0.001);
+}
+
+// cargo test --test evidence_checks security_redacts_shared_lines
+#[test]
+fn security_redacts_shared_lines_even_when_the_secret_is_ignored() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = format!("{}IOSFODNN7EXAMPLE", "AKIA");
+    fs::write(
+        tmp.path().join("mixed.js"),
+        format!(
+            "const a = ['{fake}', '0.0.0.0']; // casework-ignore: secret-aws-key\n\
+             const b = '-----BEGIN {0}-----\\nFAKE_CONTENT\\n-----END {0}-----';\n",
+            "PRIVATE KEY"
+        ),
+    )
+    .unwrap();
+    let (code, out) = casework(&["--json", "security", "--root", tmp.path().to_str().unwrap()]);
+    assert_eq!(code, 1);
+    assert_eq!(out["ignoredCount"], 1);
+    assert_eq!(out["counts"]["low"], 1);
+    assert_eq!(out["counts"]["critical"], 1);
+    let receipt = out.to_string();
+    assert!(!receipt.contains(&fake));
+    assert!(!receipt.contains("FAKE_CONTENT"));
+}
+
+// cargo test --test evidence_checks security_rejects_partial_file_lists
+#[test]
+fn security_rejects_partial_file_lists() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("present.js"), "let x = 1;").unwrap();
+    let (code, out) = casework(&[
+        "--json",
+        "security",
+        "--root",
+        tmp.path().to_str().unwrap(),
+        "--files",
+        "present.js,missing.js",
+    ]);
+    assert_eq!(code, 1);
+    assert_eq!(out["status"], "inconclusive");
+    assert!(out["error"].as_str().unwrap().contains("missing.js"));
 }
 
 #[test]

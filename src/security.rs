@@ -74,7 +74,12 @@ fn is_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-fn has_prefix_with_len(line: &str, prefix: &str, min_tail: usize, pred: fn(u8) -> bool) -> Option<usize> {
+fn has_prefix_with_len(
+    line: &str,
+    prefix: &str,
+    min_tail: usize,
+    pred: fn(u8) -> bool,
+) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut start = 0;
     while let Some(pos) = line[start..].find(prefix) {
@@ -89,34 +94,23 @@ fn has_prefix_with_len(line: &str, prefix: &str, min_tail: usize, pred: fn(u8) -
     None
 }
 
-fn redact_excerpt(line: &str, is_secret: bool) -> String {
+#[derive(Default)]
+struct LineFindings {
+    hits: Vec<(&'static str, Severity, &'static str)>,
+    ignored: usize,
+    sensitive: bool,
+}
+
+fn redact_excerpt(line: &str, sensitive: bool) -> String {
+    if sensitive {
+        return "[REDACTED]".into();
+    }
     let trimmed = line.trim();
-    if !is_secret {
-        let mut s: String = trimmed.chars().take(140).collect();
-        if trimmed.len() > s.len() {
-            s.push('…');
-        }
-        return s;
+    let mut s: String = trimmed.chars().take(140).collect();
+    if trimmed.len() > s.len() {
+        s.push('…');
     }
-    // Redact secret-like literals while keeping surrounding context readable.
-    let mut out = String::new();
-    for token in trimmed.split_whitespace() {
-        let sensitive = token.contains("AKIA")
-            || token.contains("sk_live_")
-            || token.contains("rk_live_")
-            || token.contains("ghp_")
-            || token.contains("github_pat_")
-            || token.contains("xoxb-")
-            || token.contains("xoxp-")
-            || token.contains("PRIVATE");
-        if sensitive {
-            out.push_str("[REDACTED]");
-        } else {
-            out.push_str(token);
-        }
-        out.push(' ');
-    }
-    out.trim().chars().take(120).collect()
+    s
 }
 
 fn is_ignored_inline(line: &str, rule: &str) -> bool {
@@ -129,22 +123,25 @@ fn is_ignored_inline(line: &str, rule: &str) -> bool {
     false
 }
 
-fn check_line(
-    line: &str,
-    ignored_rules: &HashSet<&str>,
-) -> (Vec<(&'static str, Severity, &'static str, bool)>, usize) {
-    let mut hits = Vec::new();
-    let mut ignored = 0usize;
+fn check_line(line: &str, ignored_rules: &HashSet<&str>) -> LineFindings {
+    let mut result = LineFindings::default();
 
-    let mut maybe_push = |rule: &'static str, sev: Severity, summary: &'static str, secret: bool| {
-        if ignored_rules.contains(rule) || is_ignored_inline(line, rule) {
-            ignored += 1;
-        } else {
-            hits.push((rule, sev, summary, secret));
-        }
-    };
+    let mut maybe_push =
+        |rule: &'static str, sev: Severity, summary: &'static str, secret: bool| {
+            // Ignoring a finding must never expose its secret through another excerpt.
+            result.sensitive |= secret;
+            if ignored_rules.contains(rule) || is_ignored_inline(line, rule) {
+                result.ignored += 1;
+            } else {
+                result.hits.push((rule, sev, summary));
+            }
+        };
 
-    if has_prefix_with_len(line, "AKIA", 16, |b| b.is_ascii_uppercase() || b.is_ascii_digit()).is_some() {
+    if has_prefix_with_len(line, "AKIA", 16, |b| {
+        b.is_ascii_uppercase() || b.is_ascii_digit()
+    })
+    .is_some()
+    {
         maybe_push(
             "secret-aws-key",
             Severity::Critical,
@@ -206,7 +203,10 @@ fn check_line(
         );
     }
 
-    if line.contains("eval(") || line.contains("new Function(") || line.contains("Code.eval_string(") {
+    if line.contains("eval(")
+        || line.contains("new Function(")
+        || line.contains("Code.eval_string(")
+    {
         let trimmed = line.trim_start();
         if !trimmed.starts_with("//") && !trimmed.starts_with('#') && !trimmed.starts_with('*') {
             maybe_push(
@@ -245,22 +245,21 @@ fn check_line(
         }
     }
 
-    (hits, ignored)
+    result
 }
 
 fn collect_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    let entries = fs::read_dir(root)
-        .with_context(|| format!("cannot list directory {}", root.display()))?;
+    let entries =
+        fs::read_dir(root).with_context(|| format!("cannot list directory {}", root.display()))?;
     let mut paths: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .collect();
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<_>>()
+        .with_context(|| format!("cannot list directory {}", root.display()))?;
     paths.sort();
 
     for path in paths {
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
+        let meta = fs::symlink_metadata(&path)
+            .with_context(|| format!("cannot inspect {}", path.display()))?;
         if meta.file_type().is_symlink() {
             continue;
         }
@@ -293,9 +292,10 @@ pub fn run(cfg: SecurityConfig<'_>) -> Result<(u8, Value)> {
             } else {
                 cfg.root.join(f)
             };
-            if full.is_file() {
-                targets.push(full);
-            }
+            let meta = fs::metadata(&full)
+                .with_context(|| format!("cannot inspect {}", full.display()))?;
+            ensure!(meta.is_file(), "expected a file at {}", full.display());
+            targets.push(full);
         }
         targets.sort();
     }
@@ -307,16 +307,26 @@ pub fn run(cfg: SecurityConfig<'_>) -> Result<(u8, Value)> {
 
     for file_path in &targets {
         let mut buf = Vec::new();
-        let Ok(mut f) = fs::File::open(file_path) else {
-            continue;
-        };
-        if f.by_ref().take(MAX_FILE_BYTES + 1).read_to_end(&mut buf).is_err() {
+        fs::File::open(file_path)
+            .and_then(|f| f.take(MAX_FILE_BYTES + 1).read_to_end(&mut buf))
+            .with_context(|| format!("cannot read {}", file_path.display()))?;
+        if buf.len() as u64 > MAX_FILE_BYTES {
+            ensure!(
+                cfg.files.is_empty(),
+                "{} exceeds the 2 MiB limit",
+                file_path.display()
+            );
             continue;
         }
-        if buf.len() as u64 > MAX_FILE_BYTES || buf.iter().take(4096).any(|&b| b == 0) {
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(&buf) else {
+        let Some(text) = std::str::from_utf8(&buf)
+            .ok()
+            .filter(|_| !buf.iter().take(4096).any(|&b| b == 0))
+        else {
+            ensure!(
+                cfg.files.is_empty(),
+                "{} is not UTF-8 text",
+                file_path.display()
+            );
             continue;
         };
         files_scanned += 1;
@@ -328,9 +338,9 @@ pub fn run(cfg: SecurityConfig<'_>) -> Result<(u8, Value)> {
             .replace('\\', "/");
 
         for (idx, line) in text.lines().enumerate() {
-            let (hits, ign) = check_line(line, &ignored_rules);
-            ignored_count += ign;
-            for (rule, severity, summary, is_secret) in hits {
+            let result = check_line(line, &ignored_rules);
+            ignored_count += result.ignored;
+            for (rule, severity, summary) in result.hits {
                 let id = format!("SEC-{:03}", findings.len() + 1);
                 findings.push(Finding {
                     id,
@@ -339,7 +349,7 @@ pub fn run(cfg: SecurityConfig<'_>) -> Result<(u8, Value)> {
                     file: display_path.clone(),
                     line: idx + 1,
                     summary,
-                    excerpt: redact_excerpt(line, is_secret),
+                    excerpt: redact_excerpt(line, result.sensitive),
                 });
             }
         }
@@ -364,7 +374,11 @@ pub fn run(cfg: SecurityConfig<'_>) -> Result<(u8, Value)> {
     }
 
     let status = if blocking == 0 { "passed" } else { "failed" };
-    let cap = if cfg.full { findings.len() } else { findings.len().min(25) };
+    let cap = if cfg.full {
+        findings.len()
+    } else {
+        findings.len().min(25)
+    };
 
     let finding_values: Vec<Value> = findings
         .iter()

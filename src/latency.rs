@@ -1,11 +1,7 @@
 use crate::process::execute;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{
-    fs,
-    path::Path,
-    time::Instant,
-};
+use std::{fs, path::Path, time::Instant};
 
 pub struct LatencyConfig<'a> {
     pub samples: usize,
@@ -69,7 +65,10 @@ pub fn run(cfg: LatencyConfig<'_>, deadline: Instant) -> Result<(u8, Value)> {
         ("--max-ms", cfg.max_ms),
     ] {
         if let Some(ms) = val {
-            ensure!(ms.is_finite() && ms > 0.0, "{label} must be a positive number");
+            ensure!(
+                ms.is_finite() && ms > 0.0,
+                "{label} must be a positive number"
+            );
         }
     }
 
@@ -92,7 +91,7 @@ pub fn run(cfg: LatencyConfig<'_>, deadline: Instant) -> Result<(u8, Value)> {
     for _ in 0..cfg.samples {
         let start = Instant::now();
         let (code, diag) = execute(cfg.command, deadline)?;
-        let elapsed_ms = round2(start.elapsed().as_secs_f64() * 1000.0);
+        let elapsed_ms = start.elapsed().as_nanos() as f64 / 1_000_000.0;
         samples_ms.push(elapsed_ms);
         if code != cfg.expect_exit {
             exit_failures += 1;
@@ -110,12 +109,12 @@ pub fn run(cfg: LatencyConfig<'_>, deadline: Instant) -> Result<(u8, Value)> {
     let mut sorted = samples_ms.clone();
     sorted.sort_by(|a, b| a.total_cmp(b));
 
-    let min_ms = round2(*sorted.first().unwrap_or(&0.0));
-    let max_ms = round2(*sorted.last().unwrap_or(&0.0));
-    let mean_ms = round2(sorted.iter().sum::<f64>() / (sorted.len() as f64));
-    let p50_ms = round2(percentile(&sorted, 50.0));
-    let p95_ms = round2(percentile(&sorted, 95.0));
-    let p99_ms = round2(percentile(&sorted, 99.0));
+    let min_ms = sorted[0];
+    let max_ms = sorted[sorted.len() - 1];
+    let mean_ms = sorted.iter().sum::<f64>() / sorted.len() as f64;
+    let p50_ms = percentile(&sorted, 50.0);
+    let p95_ms = percentile(&sorted, 95.0);
+    let p99_ms = percentile(&sorted, 99.0);
 
     let mut breaches = Vec::new();
     if exit_failures > 0 {
@@ -126,38 +125,29 @@ pub fn run(cfg: LatencyConfig<'_>, deadline: Instant) -> Result<(u8, Value)> {
             "diagnostic": first_failure_diag.unwrap_or_default()
         }));
     }
+    let mut budget_obj = serde_json::Map::new();
     for (metric, observed, limit) in [
         ("p50Ms", p50_ms, cfg.p50_ms),
         ("p95Ms", p95_ms, cfg.p95_ms),
         ("p99Ms", p99_ms, cfg.p99_ms),
         ("maxMs", max_ms, cfg.max_ms),
     ] {
-        if let Some(budget) = limit
-            && observed > budget
-        {
+        let Some(budget) = limit else { continue };
+        budget_obj.insert(metric.into(), json!(budget));
+        if observed > budget {
             breaches.push(json!({
                 "metric": metric,
                 "observedMs": observed,
-                "budgetMs": round2(budget)
+                "budgetMs": budget
             }));
         }
     }
 
-    let status = if breaches.is_empty() { "passed" } else { "failed" };
-
-    let mut budget_obj = serde_json::Map::new();
-    if let Some(v) = cfg.p50_ms {
-        budget_obj.insert("p50Ms".into(), json!(round2(v)));
-    }
-    if let Some(v) = cfg.p95_ms {
-        budget_obj.insert("p95Ms".into(), json!(round2(v)));
-    }
-    if let Some(v) = cfg.p99_ms {
-        budget_obj.insert("p99Ms".into(), json!(round2(v)));
-    }
-    if let Some(v) = cfg.max_ms {
-        budget_obj.insert("maxMs".into(), json!(round2(v)));
-    }
+    let status = if breaches.is_empty() {
+        "passed"
+    } else {
+        "failed"
+    };
 
     let mut result = json!({
         "check": "latency",
@@ -183,19 +173,19 @@ pub fn run(cfg: LatencyConfig<'_>, deadline: Instant) -> Result<(u8, Value)> {
         let mut baseline_obj = serde_json::Map::new();
         let mut deltas_obj = serde_json::Map::new();
         if let Some(v) = b50 {
-            baseline_obj.insert("p50Ms".into(), json!(round2(v)));
+            baseline_obj.insert("p50Ms".into(), json!(v));
             if let Some(d) = delta_pct(p50_ms, v) {
                 deltas_obj.insert("p50Pct".into(), json!(d));
             }
         }
         if let Some(v) = b95 {
-            baseline_obj.insert("p95Ms".into(), json!(round2(v)));
+            baseline_obj.insert("p95Ms".into(), json!(v));
             if let Some(d) = delta_pct(p95_ms, v) {
                 deltas_obj.insert("p95Pct".into(), json!(d));
             }
         }
         if let Some(v) = b99 {
-            baseline_obj.insert("p99Ms".into(), json!(round2(v)));
+            baseline_obj.insert("p99Ms".into(), json!(v));
             if let Some(d) = delta_pct(p99_ms, v) {
                 deltas_obj.insert("p99Pct".into(), json!(d));
             }
